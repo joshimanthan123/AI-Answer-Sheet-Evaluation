@@ -4,8 +4,9 @@ import { studentService } from '../../services/student.service';
 
 interface Exam {
   id: string;
+  submissionId?: string | null;
   title: string;
-  subject: string;
+  subject: string | { _id?: string; name?: string; code?: string };
   subjectCode: string;
   startTime: string;
   endTime: string;
@@ -16,6 +17,14 @@ interface Exam {
   canEnter: boolean;
   reason?: string | null;
 }
+
+const formatSubjectName = (subject: Exam['subject'], fallback = 'General Subject'): string => {
+  if (!subject) return fallback;
+  if (typeof subject === 'object') {
+    return subject.name || subject.code || fallback;
+  }
+  return String(subject);
+};
 
 export const MyExams: React.FC = () => {
   const [exams, setExams] = useState<Exam[]>([]);
@@ -48,12 +57,20 @@ export const MyExams: React.FC = () => {
         limit: 9,
       });
 
-      if (res && res.success) {
-        setExams(res.exams || []);
-        if (res.pagination) {
-          setPage(res.pagination.page || 1);
-          setTotalPages(res.pagination.totalPages || 1);
-        }
+      const examList = Array.isArray(res?.exams)
+        ? res.exams
+        : Array.isArray(res)
+        ? res
+        : Array.isArray(res?.data)
+        ? res.data
+        : [];
+
+      setExams(examList);
+      if (res?.pagination) {
+        setPage(res.pagination.page || 1);
+        setTotalPages(res.pagination.totalPages || 1);
+      } else {
+        setTotalPages(1);
       }
     } catch (err: any) {
       console.error(err);
@@ -149,22 +166,31 @@ export const MyExams: React.FC = () => {
           <p className="text-sm text-on-surface-variant mt-1">View assigned subjects, start eligible exams, and verify submitted paper results.</p>
         </div>
 
-        {/* Search form */}
-        <form onSubmit={handleSearchSubmit} className="flex items-center gap-2">
-          <input
-            type="text"
-            placeholder="Search subject / title..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="px-4 py-2 border border-outline-variant/30 rounded-xl bg-surface-container-low text-xs text-on-surface focus:outline-none focus:ring-1 focus:ring-primary w-48 sm:w-64"
-          />
-          <button
-            type="submit"
-            className="px-4 py-2 bg-primary text-on-primary rounded-xl text-xs font-bold hover:shadow-md active:scale-95 transition-all"
+        {/* Search form & Upload shortcut */}
+        <div className="flex flex-wrap items-center gap-2">
+          <form onSubmit={handleSearchSubmit} className="flex items-center gap-2">
+            <input
+              type="text"
+              placeholder="Search subject / title..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="px-4 py-2 border border-outline-variant/30 rounded-xl bg-surface-container-low text-xs text-on-surface focus:outline-none focus:ring-1 focus:ring-primary w-48 sm:w-56"
+            />
+            <button
+              type="submit"
+              className="px-4 py-2 bg-primary text-on-primary rounded-xl text-xs font-bold hover:shadow-md active:scale-95 transition-all cursor-pointer"
+            >
+              Search
+            </button>
+          </form>
+          <Link
+            to="/student/upload-answer-sheet"
+            className="px-3.5 py-2 bg-secondary/15 hover:bg-secondary/25 text-secondary rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all"
           >
-            Search
-          </button>
-        </form>
+            <span className="material-symbols-outlined text-sm">upload_file</span>
+            <span>Upload Answer Sheet</span>
+          </Link>
+        </div>
       </div>
 
       {/* Tabs list filter */}
@@ -232,20 +258,25 @@ export const MyExams: React.FC = () => {
         <>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {exams.map((exam) => {
-              const start = new Date(exam.startTime);
-              const formattedDate = start.toLocaleDateString(undefined, {
-                weekday: 'short',
-                month: 'short',
-                day: 'numeric',
-                year: 'numeric'
-              });
-              const formattedTime = `${start.toLocaleTimeString(undefined, {
-                hour: '2-digit',
-                minute: '2-digit'
-              })} - ${new Date(exam.endTime).toLocaleTimeString(undefined, {
-                hour: '2-digit',
-                minute: '2-digit'
-              })}`;
+              const start = exam.startTime ? new Date(exam.startTime) : new Date();
+              const end = exam.endTime ? new Date(exam.endTime) : new Date(start.getTime() + (exam.duration || 60) * 60000);
+              const formattedDate = !isNaN(start.getTime())
+                ? start.toLocaleDateString(undefined, {
+                    weekday: 'short',
+                    month: 'short',
+                    day: 'numeric',
+                    year: 'numeric'
+                  })
+                : 'Scheduled';
+              const formattedTime = !isNaN(start.getTime()) && !isNaN(end.getTime())
+                ? `${start.toLocaleTimeString(undefined, {
+                    hour: '2-digit',
+                    minute: '2-digit'
+                  })} - ${end.toLocaleTimeString(undefined, {
+                    hour: '2-digit',
+                    minute: '2-digit'
+                  })}`
+                : `${exam.duration || 60} mins`;
 
               return (
                 <div
@@ -265,7 +296,7 @@ export const MyExams: React.FC = () => {
                     </div>
                     
                     <h3 className="font-bold text-sm text-on-surface line-clamp-2" title={exam.title}>{exam.title}</h3>
-                    <p className="text-xs text-on-surface-variant mt-1 truncate">{exam.subject}</p>
+                    <p className="text-xs text-on-surface-variant mt-1 truncate">{formatSubjectName(exam.subject)}</p>
 
                     <div className="flex flex-col gap-2 mt-4 text-[11px] text-on-surface-variant">
                       <div className="flex items-center gap-2">
@@ -327,9 +358,9 @@ export const MyExams: React.FC = () => {
                           Track Progress
                         </Link>
                         <Link
-                          to={`/student/evaluations/${exam.id}`}
+                          to="/student/upload-answer-sheet"
                           className="px-3 py-2.5 border border-outline-variant/30 hover:bg-outline-variant/10 rounded-xl text-xs font-bold text-center transition-all flex items-center justify-center cursor-pointer"
-                          title="View Digital Slate"
+                          title="View Submission History"
                         >
                           <span className="material-symbols-outlined text-xs">draw</span>
                         </Link>
@@ -346,9 +377,9 @@ export const MyExams: React.FC = () => {
                           View Result
                         </Link>
                         <Link
-                          to={`/student/evaluations/${exam.id}`}
+                          to={`/student/results/${exam.submissionId || exam.id}`}
                           className="px-3 py-2.5 border border-outline-variant/30 hover:bg-outline-variant/10 rounded-xl text-xs font-bold text-center transition-all flex items-center justify-center cursor-pointer"
-                          title="View Digital Slate"
+                          title="View Detailed Report & Digital Slate"
                         >
                           <span className="material-symbols-outlined text-xs">draw</span>
                         </Link>
@@ -416,7 +447,7 @@ export const MyExams: React.FC = () => {
             <div className="flex flex-col gap-3 text-xs text-on-surface-variant">
               <div>
                 <span className="font-semibold text-outline tracking-wide text-[10px] uppercase">Subject Description</span>
-                <p className="mt-1 font-normal leading-relaxed">{selectedExam.subject} examination session.</p>
+                <p className="mt-1 font-normal leading-relaxed">{formatSubjectName(selectedExam.subject)} examination session.</p>
               </div>
 
               <div className="grid grid-cols-2 gap-4 bg-surface-container-low p-4 rounded-2xl border border-outline-variant/10 mt-2">

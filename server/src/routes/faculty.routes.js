@@ -1,6 +1,7 @@
 import express from "express";
 import facultyController from "../controllers/faculty.controller.js";
 import examController from "../controllers/exam.controller.js";
+import answerSheetController from "../controllers/answerSheet.controller.js";
 import resultPublicationController from "../controllers/resultPublication.controller.js";
 import authMiddleware from "../middleware/auth.middleware.js";
 import { authorize } from "../middleware/role.middleware.js";
@@ -15,8 +16,10 @@ router.use(authMiddleware);
 router.use(authorize(ROLES.FACULTY, ROLES.ADMIN));
 
 router.get("/dashboard", facultyController.getFacultyDashboard);
+router.get("/profile", facultyController.getFacultyProfile);
 router.post("/exams", examValidator, validate, examController.createExam);
 router.get("/submissions", facultyController.getFacultySubmissions);
+router.get("/answer-sheets", answerSheetController.getAllAnswerSheets);
 router.get("/review-queue", facultyController.getFacultyReviewQueue);
 router.get("/answer-sheets/review-queue", facultyController.getFacultyReviewQueue);
 router.get("/answer-sheets/:id/review", facultyController.getFacultyReviewDetails);

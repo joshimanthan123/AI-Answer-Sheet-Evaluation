@@ -281,35 +281,28 @@ export const analyticsService = {
     return resData.data || resData;
   },
 
-  exportCSV: (examId: string): void => {
-    const token = localStorage.getItem('gradeai_token') || localStorage.getItem('token');
-    const baseURL = apiClient.defaults.baseURL || 'http://localhost:5000/api';
-    const url = `${baseURL}/analytics/exam/${examId}/export/csv?token=${token || ''}`;
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', `evaluation-analytics-${examId}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  exportCSV: async (examId: string): Promise<void> => {
+    const { downloadAuthenticatedFile } = await import('../utils/fileDownload');
+    await downloadAuthenticatedFile(
+      `/analytics/exam/${examId}/export/csv`,
+      `evaluation-analytics-${examId}.csv`
+    );
   },
 
-  exportPDF: (examId: string): void => {
-    const token = localStorage.getItem('gradeai_token') || localStorage.getItem('token');
-    const baseURL = apiClient.defaults.baseURL || 'http://localhost:5000/api';
-    const url = `${baseURL}/analytics/exam/${examId}/export/pdf?token=${token || ''}`;
-    window.open(url, '_blank');
+  exportPDF: async (examId: string): Promise<void> => {
+    const { downloadAuthenticatedFile } = await import('../utils/fileDownload');
+    await downloadAuthenticatedFile(
+      `/analytics/exam/${examId}/export/pdf`,
+      `evaluation-analytics-${examId}.pdf`
+    );
   },
 
-  exportExcel: (examId: string): void => {
-    const token = localStorage.getItem('gradeai_token') || localStorage.getItem('token');
-    const baseURL = apiClient.defaults.baseURL || 'http://localhost:5000/api';
-    const url = `${baseURL}/analytics/exam/${examId}/export/excel?token=${token || ''}`;
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', `evaluation-analytics-${examId}.xls`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  exportExcel: async (examId: string): Promise<void> => {
+    const { downloadAuthenticatedFile } = await import('../utils/fileDownload');
+    await downloadAuthenticatedFile(
+      `/analytics/exam/${examId}/export/excel`,
+      `evaluation-analytics-${examId}.xls`
+    );
   },
 };
 

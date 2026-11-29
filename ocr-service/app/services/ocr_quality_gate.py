@@ -20,6 +20,10 @@ class QualityGateResult:
     needsReview: bool
     qualityReasons: List[str] = field(default_factory=list)
 
+    @property
+    def reason(self) -> Optional[str]:
+        return "; ".join(self.qualityReasons) if self.qualityReasons else None
+
 class OCRQualityGate:
     """
     Evaluates raw handwriting recognition outputs against quality, confidence,

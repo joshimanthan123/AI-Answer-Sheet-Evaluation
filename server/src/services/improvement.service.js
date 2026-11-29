@@ -3,9 +3,22 @@ import ImprovementSuggestion from "../models/ImprovementSuggestion.js";
 import Exam from "../models/Exam.js";
 import Evaluation from "../models/Evaluation.js";
 import User from "../models/User.js";
+import Subject from "../models/Subject.js";
 import ApiError from "../utils/ApiError.js";
 import { STATUS_CODES } from "../constants/statusCodes.js";
 import logger from "../utils/logger.js";
+
+const getFacultyAllowedExamIds = async (userId) => {
+  const facultySubjects = await Subject.find({ faculty: userId, isDeleted: false }).select("_id").lean();
+  const subjectIds = facultySubjects.map((s) => s._id);
+  const facultyExams = await Exam.find({
+    $or: [{ createdBy: userId }, { subject: { $in: subjectIds } }],
+    isDeleted: false,
+  })
+    .select("_id")
+    .lean();
+  return facultyExams.map((e) => e._id);
+};
 
 /**
  * Calculates AI Evaluation Improvement Dashboard Analytics.
@@ -14,12 +27,17 @@ export const getImprovementAnalytics = async (examIdFilter, requestingUser) => {
   const filter = { isDeleted: false };
 
   if (requestingUser.role === "faculty") {
-    const facultyExams = await Exam.find({ createdBy: requestingUser._id, isDeleted: false }).select("_id");
-    const examIds = facultyExams.map((e) => e._id);
-    filter.examId = { $in: examIds };
-  }
-
-  if (examIdFilter) {
+    const examIds = await getFacultyAllowedExamIds(requestingUser._id);
+    if (examIdFilter) {
+      const allowed = examIds.some((id) => id.toString() === String(examIdFilter));
+      if (!allowed) {
+        throw new ApiError(STATUS_CODES.FORBIDDEN, "You are not authorized to view analytics for this exam.");
+      }
+      filter.examId = examIdFilter;
+    } else {
+      filter.examId = { $in: examIds };
+    }
+  } else if (examIdFilter) {
     filter.examId = examIdFilter;
   }
 
@@ -180,6 +198,13 @@ export const createImprovementSuggestion = async (data, requestingUser) => {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Associated exam not found.");
   }
 
+  if (requestingUser.role === "faculty") {
+    const allowedExamIds = await getFacultyAllowedExamIds(requestingUser._id);
+    if (!allowedExamIds.some((id) => id.toString() === exam._id.toString())) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "You are not authorized to propose improvements for this exam.");
+    }
+  }
+
   const numQNum = parseInt(String(questionNumber).replace(/[^\d]/g, ""));
   const examQ = exam.questions.find((q) => q.questionNumber === numQNum || String(q.questionNumber) === String(questionNumber));
   if (!examQ) {
@@ -227,12 +252,19 @@ export const getImprovementSuggestions = async (query = {}, requestingUser) => {
   const filter = { isDeleted: false };
 
   if (requestingUser.role === "faculty") {
-    const facultyExams = await Exam.find({ createdBy: requestingUser._id, isDeleted: false }).select("_id");
-    const examIds = facultyExams.map((e) => e._id);
-    filter.examId = { $in: examIds };
+    const examIds = await getFacultyAllowedExamIds(requestingUser._id);
+    if (examId) {
+      const allowed = examIds.some((id) => id.toString() === String(examId));
+      if (!allowed) {
+        return { items: [], total: 0, page: parseInt(page) || 1, limit: parseInt(limit) || 10, totalPages: 0 };
+      }
+      filter.examId = examId;
+    } else {
+      filter.examId = { $in: examIds };
+    }
+  } else if (examId) {
+    filter.examId = examId;
   }
-
-  if (examId) filter.examId = examId;
   if (status) filter.status = status;
   if (type) filter.type = type;
 
@@ -262,7 +294,7 @@ export const getImprovementSuggestions = async (query = {}, requestingUser) => {
 /**
  * Retrieves evidence and compare package for an improvement suggestion.
  */
-export const getSuggestionEvidenceAndCompare = async (suggestionId) => {
+export const getSuggestionEvidenceAndCompare = async (suggestionId, requestingUser = null) => {
   const suggestion = await ImprovementSuggestion.findById(suggestionId)
     .populate("examId", "title totalMarks questions")
     .populate("createdBy", "name email role")
@@ -271,6 +303,14 @@ export const getSuggestionEvidenceAndCompare = async (suggestionId) => {
 
   if (!suggestion) {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Improvement suggestion not found.");
+  }
+
+  if (requestingUser && requestingUser.role === "faculty") {
+    const allowedExamIds = await getFacultyAllowedExamIds(requestingUser._id);
+    const sugExamId = suggestion.examId?._id ? suggestion.examId._id.toString() : String(suggestion.examId);
+    if (!allowedExamIds.some((id) => id.toString() === sugExamId)) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "You are not authorized to view this improvement suggestion.");
+    }
   }
 
   // Fetch feedback evidence
@@ -343,6 +383,13 @@ export const reviewImprovementSuggestion = async (suggestionId, action, reviewCo
   const exam = await Exam.findById(suggestion.examId);
   if (!exam) {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Associated exam not found.");
+  }
+
+  if (requestingUser.role === "faculty") {
+    const allowedExamIds = await getFacultyAllowedExamIds(requestingUser._id);
+    if (!allowedExamIds.some((id) => id.toString() === exam._id.toString())) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "You are not authorized to review suggestions for this exam.");
+    }
   }
 
   const numQNum = parseInt(String(suggestion.questionNumber).replace(/[^\d]/g, ""));

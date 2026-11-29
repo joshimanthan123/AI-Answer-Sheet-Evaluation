@@ -4,6 +4,7 @@ import { useNotifications } from '../../context/NotificationContext';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import { resultsService, ResultSummary, ExamAnalytics } from '../../services/results.service';
 import { examService, Exam } from '../../services/exam.service';
+import { getErrorMessage } from '../../utils/fileDownload';
 
 export const ResultsDashboard: React.FC = () => {
   const { examId } = useParams<{ examId: string }>();
@@ -33,7 +34,7 @@ export const ResultsDashboard: React.FC = () => {
       setAnalytics(analyticsData);
     } catch (err: any) {
       console.error('Error loading data:', err);
-      addToast(err.response?.data?.message || 'Failed to retrieve analytics data.', 'error');
+      addToast(getErrorMessage(err, 'Failed to retrieve analytics data.'), 'error');
     }
   };
 
@@ -86,15 +87,24 @@ export const ResultsDashboard: React.FC = () => {
     }, 0);
   };
 
-  const handleCSVExport = () => {
+  const handleCSVExport = async () => {
     if (!examId) return;
-    resultsService.exportExamResultsCSV(examId);
-    addToast('Results CSV file export initiated.', 'success');
+    try {
+      await resultsService.exportExamResultsCSV(examId);
+      addToast('Results CSV file exported successfully.', 'success');
+    } catch (err: any) {
+      addToast(getErrorMessage(err, 'Failed to export results CSV.'), 'error');
+    }
   };
 
-  const handleSummaryReport = () => {
+  const handleSummaryReport = async () => {
     if (!examId) return;
-    resultsService.downloadExamSummaryReport(examId);
+    try {
+      await resultsService.downloadExamSummaryReport(examId);
+      addToast('Summary report downloaded.', 'success');
+    } catch (err: any) {
+      addToast(getErrorMessage(err, 'Failed to download summary report.'), 'error');
+    }
   };
 
   const getDifficultyBadge = (difficulty: 'easy' | 'moderate' | 'difficult') => {
@@ -469,7 +479,7 @@ export const ResultsDashboard: React.FC = () => {
             <p className="text-xs text-outline italic">No finalized evaluation results match these filters.</p>
             {statusFilter === 'finalized' && (
               <Link 
-                to="/faculty/review-evaluations"
+                to="/faculty/evaluations?view=pending"
                 className="mt-2 inline-flex items-center gap-1 text-[11px] text-primary font-bold hover:underline"
               >
                 <span className="material-symbols-outlined text-[12px]">rate_review</span>

@@ -3,8 +3,9 @@ import { Link } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { facultyService } from '../../services/faculty.service';
 import subjectService from '../../services/subject.service';
-import { AnswerSheet, Subject } from '../../types';
+import { Subject } from '../../types';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
+import { getErrorMessage } from '../../utils/fileDownload';
 
 export const FacultyDashboard: React.FC = () => {
   const { user } = useAuth();
@@ -12,36 +13,48 @@ export const FacultyDashboard: React.FC = () => {
   const [selectedSubId, setSelectedSubId] = useState('');
   const [dashboardData, setDashboardData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [errorRec, setErrorRec] = useState('');
 
   useEffect(() => {
-    const loadData = async () => {
+    subjectService
+      .getSubjects()
+      .then((subs) => setSubjects(subs))
+      .catch(() => setSubjects([]));
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadDashboard = async () => {
       try {
-        const [dash, subs] = await Promise.all([
-          facultyService.getDashboardData(),
-          subjectService.getSubjects().catch(() => [])
-        ]);
-        setDashboardData(dash);
-        setSubjects(subs);
-        if (subs.length > 0) setSelectedSubId(subs[0].id);
+        setErrorRec('');
+        if (dashboardData) setRefreshing(true);
+        else setLoading(true);
+        const dash = await facultyService.getDashboardData(selectedSubId || undefined);
+        if (active) setDashboardData(dash);
       } catch (err: any) {
+        if (!active) return;
         console.error('Faculty Dashboard Data Retrieval Error:', err);
-        const status = err.response?.status || err.statusCode || (err.message && err.message.includes('Network') ? 'Network Error' : '');
+        const status = err?.statusCode || err?.response?.status;
         if (status === 401) {
-          setErrorRec('Authentication error. Session expired or invalid details.');
+          setErrorRec('Authentication error. Session expired or invalid credentials.');
         } else if (status === 403) {
           setErrorRec('Access Denied. You do not have faculty authorization.');
-        } else if (status === 404) {
-          setErrorRec('Endpoint not found (404). Please check route registration.');
         } else {
-          setErrorRec(`Failed to retrieve server data. Error: ${err.message || err.toString()}`);
+          setErrorRec(getErrorMessage(err, 'Failed to retrieve dashboard data from server.'));
         }
       } finally {
-        setLoading(false);
+        if (active) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     };
-    loadData();
-  }, []);
+    loadDashboard();
+    return () => {
+      active = false;
+    };
+  }, [selectedSubId]);
 
   if (loading) return <LoadingSpinner size="lg" className="py-20" />;
 
@@ -51,6 +64,7 @@ export const FacultyDashboard: React.FC = () => {
     totalAnswerSheets: 0,
     pendingEvaluations: 0,
     completedEvaluations: 0,
+    failedEvaluations: 0,
     discrepancyFlags: 0,
     averageClassMarks: '0'
   };
@@ -63,10 +77,7 @@ export const FacultyDashboard: React.FC = () => {
   ];
 
   const hasChartData = distributionData.some((d: any) => d.amt > 0);
-
-  const filteredPending = (dashboardData?.recentSubmissions || []).filter(
-    (s: any) => !selectedSubId || s.subject?._id === selectedSubId || s.subject === selectedSubId
-  );
+  const recentSubmissions = dashboardData?.recentSubmissions || [];
 
   const formatActivityTime = (dateString: string) => {
     try {
@@ -85,10 +96,13 @@ export const FacultyDashboard: React.FC = () => {
           <h2 className="text-2xl font-black text-on-surface font-display">
             Welcome back, {user?.name || 'Evaluator'}
           </h2>
-          <p className="text-sm text-on-surface-variant mt-1">Manage semantic OCR model solutions and approve student feedback.</p>
+          <p className="text-sm text-on-surface-variant mt-1">Manage exams, reference answers, AI evaluations, and student grading workflows.</p>
         </div>
 
         <div className="flex items-center gap-3">
+          {refreshing && (
+            <span className="material-symbols-outlined animate-spin text-primary text-base">progress_activity</span>
+          )}
           <span className="text-xs font-semibold text-outline uppercase tracking-wider">Focus Subject:</span>
           <select 
             value={selectedSubId}
@@ -109,53 +123,99 @@ export const FacultyDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Bento Grid Analytics (5 slots) */}
+      {Number(stats.failedEvaluations || 0) > 0 && (
+        <div className="p-4 bg-amber-50 dark:bg-amber-950/20 border border-amber-300/60 dark:border-amber-700/40 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-amber-800 dark:text-amber-300 text-xs font-semibold">
+            <span className="material-symbols-outlined text-lg">error</span>
+            <span>
+              {stats.failedEvaluations} submission(s) encountered OCR or AI evaluation failures and require attention.
+            </span>
+          </div>
+          <Link
+            to="/faculty/evaluation-queue"
+            className="px-3 py-1.5 bg-amber-600 text-white rounded-xl text-[11px] font-bold hover:bg-amber-700 transition-colors shrink-0 text-center"
+          >
+            Inspect Failed Items
+          </Link>
+        </div>
+      )}
+
+      {/* Bento Grid Analytics (5 clickable slots) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6">
-        <div className="glass-card p-6 rounded-2xl border-outline-variant/30 flex flex-col justify-between bg-white dark:bg-surface-container">
+        <Link
+          to="/faculty/subjects"
+          className="glass-card p-6 rounded-2xl border-outline-variant/30 flex flex-col justify-between bg-white dark:bg-surface-container hover:border-primary/40 hover:shadow-md transition-all"
+        >
           <div>
             <span className="text-[10px] font-bold text-outline uppercase tracking-wider">Total Subjects</span>
             <h3 className="text-3xl font-black text-primary mt-2 font-display">{stats.totalSubjects}</h3>
           </div>
-          <p className="text-xs text-on-surface-variant mt-4">Assigned to your profile.</p>
-        </div>
+          <p className="text-xs text-on-surface-variant mt-4 flex items-center justify-between">
+            <span>Assigned to your profile</span>
+            <span className="material-symbols-outlined text-sm text-primary">arrow_forward</span>
+          </p>
+        </Link>
 
-        <div className="glass-card p-6 rounded-2xl border-outline-variant/30 flex flex-col justify-between bg-white dark:bg-surface-container">
+        <Link
+          to={selectedSubId ? `/faculty/exams?subjectId=${selectedSubId}` : '/faculty/exams'}
+          className="glass-card p-6 rounded-2xl border-outline-variant/30 flex flex-col justify-between bg-white dark:bg-surface-container hover:border-secondary/40 hover:shadow-md transition-all"
+        >
           <div>
             <span className="text-[10px] font-bold text-outline uppercase tracking-wider">Total Exams</span>
             <h3 className="text-3xl font-black text-secondary mt-2 font-display">{stats.totalExams}</h3>
           </div>
-          <p className="text-xs text-on-surface-variant mt-4">Active and draft evaluations.</p>
-        </div>
+          <p className="text-xs text-on-surface-variant mt-4 flex items-center justify-between">
+            <span>Active and draft exams</span>
+            <span className="material-symbols-outlined text-sm text-secondary">arrow_forward</span>
+          </p>
+        </Link>
 
-        <div className="glass-card p-6 rounded-2xl border-outline-variant/30 flex flex-col justify-between bg-white dark:bg-surface-container">
+        <Link
+          to="/faculty/evaluation-queue"
+          className="glass-card p-6 rounded-2xl border-outline-variant/30 flex flex-col justify-between bg-white dark:bg-surface-container hover:border-green-500/40 hover:shadow-md transition-all"
+        >
           <div>
             <span className="text-[10px] font-bold text-outline uppercase tracking-wider">Total Answer Sheets</span>
             <h3 className="text-3xl font-black text-green-700 mt-2 font-display">{stats.totalAnswerSheets}</h3>
           </div>
-          <p className="text-xs text-on-surface-variant mt-4">Total students upload items.</p>
-        </div>
+          <p className="text-xs text-on-surface-variant mt-4 flex items-center justify-between">
+            <span>{stats.completedEvaluations || 0} completed</span>
+            <span className="material-symbols-outlined text-sm text-green-700">arrow_forward</span>
+          </p>
+        </Link>
 
-        <div className="glass-card p-6 rounded-2xl border-outline-variant/30 flex flex-col justify-between bg-white dark:bg-surface-container">
+        <Link
+          to="/faculty/evaluations?view=pending"
+          className="glass-card p-6 rounded-2xl border-outline-variant/30 flex flex-col justify-between bg-white dark:bg-surface-container hover:border-orange-500/40 hover:shadow-md transition-all"
+        >
           <div>
             <span className="text-[10px] font-bold text-outline uppercase tracking-wider">Pending Evaluations</span>
             <h3 className="text-3xl font-black text-orange-600 mt-2 font-display">{stats.pendingEvaluations}</h3>
           </div>
-          <p className="text-xs text-on-surface-variant mt-4">Verification queues pending.</p>
-        </div>
+          <p className="text-xs text-on-surface-variant mt-4 flex items-center justify-between">
+            <span>Awaiting review or OCR</span>
+            <span className="material-symbols-outlined text-sm text-orange-600">arrow_forward</span>
+          </p>
+        </Link>
 
-        <div className="glass-card p-6 rounded-2xl border-outline-variant/30 flex flex-col justify-between bg-white dark:bg-surface-container">
+        <Link
+          to="/faculty/analytics"
+          className="glass-card p-6 rounded-2xl border-outline-variant/30 flex flex-col justify-between bg-white dark:bg-surface-container hover:border-purple-500/40 hover:shadow-md transition-all"
+        >
           <div>
-            <span className="text-[10px] font-bold text-outline uppercase tracking-wider">Average Class marks</span>
+            <span className="text-[10px] font-bold text-outline uppercase tracking-wider">Average Class Marks</span>
             <h3 className="text-3xl font-black text-purple-700 mt-2 font-display">{stats.averageClassMarks}%</h3>
           </div>
-          <p className="text-xs text-on-surface-variant mt-4">Across published exams.</p>
-        </div>
+          <p className="text-xs text-on-surface-variant mt-4 flex items-center justify-between">
+            <span>Across graded evaluations</span>
+            <span className="material-symbols-outlined text-sm text-purple-700">arrow_forward</span>
+          </p>
+        </Link>
       </div>
 
       {/* Distribution charts rendering block */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        
-        {/* Class distribution metrics bars representative */}
+        {/* Class distribution metrics bars */}
         <div className="lg:col-span-2 glass-card p-6 rounded-2xl border-outline-variant/30 bg-white dark:bg-surface-container">
           <h3 className="text-base font-bold text-on-surface mb-6 flex items-center gap-2 font-display">
             <span className="material-symbols-outlined text-primary text-xl">analytics</span> Mark Distribution Ranges
@@ -164,19 +224,18 @@ export const FacultyDashboard: React.FC = () => {
           {!hasChartData ? (
             <div className="h-44 flex flex-col items-center justify-center text-xs text-outline gap-2">
               <span className="material-symbols-outlined text-3xl text-outline/50">bar_chart</span>
-              No data available yet
+              No evaluated mark distribution data available yet
             </div>
           ) : (
             <div className="h-44 flex items-end justify-between px-6 pb-2">
               {distributionData.map((d: any) => {
-                // Find maximum amount to render scale height
                 const maxVal = Math.max(...distributionData.map((x: any) => x.amt), 1);
-                const heightPct = (d.amt / maxVal) * 80 + 5; // offset slightly for appearance
+                const heightPct = d.amt > 0 ? Math.max((d.amt / maxVal) * 80 + 8, 12) : 0;
                 return (
                   <div key={d.label} className="flex flex-col items-center gap-2 flex-grow">
                     <div className="w-12 bg-outline-variant/10 rounded-t-lg h-32 relative">
                       <div 
-                        className={`absolute bottom-0 w-full rounded-t-lg transition-all duration-1000 ease-out ${d.color}`}
+                        className={`absolute bottom-0 w-full rounded-t-lg transition-all duration-700 ease-out ${d.color}`}
                         style={{ height: `${heightPct}%` }}
                       >
                         <span className="absolute -top-6 left-1/2 -translate-x-1/2 text-[10px] font-bold text-on-surface">
@@ -194,7 +253,6 @@ export const FacultyDashboard: React.FC = () => {
 
         {/* Action Panel and Logs split */}
         <div className="flex flex-col gap-4">
-          
           {/* Recent Activity Log */}
           <div className="glass-card p-5 rounded-2xl border-outline-variant/30 text-left bg-white dark:bg-surface-container flex flex-col gap-4 flex-grow max-h-[170px] overflow-y-auto custom-scrollbar">
             <h4 className="font-bold text-xs text-on-surface flex items-center gap-1.5 font-display uppercase tracking-wider">
@@ -219,17 +277,17 @@ export const FacultyDashboard: React.FC = () => {
 
           <div className="flex gap-4">
             <Link 
-              to="/faculty/model-answers" 
+              to="/faculty/reference-answers" 
               className="flex-1 py-3 bg-primary/10 text-primary border border-primary/20 font-black text-[10px] text-center rounded-xl hover:bg-primary/20 transition-all shadow-sm active:scale-95 flex items-center justify-center gap-1 uppercase tracking-wider"
             >
-              <span className="material-symbols-outlined text-sm">draw</span> Configure Schema
+              <span className="material-symbols-outlined text-sm">menu_book</span> Reference Answers
             </Link>
             
             <Link 
               to="/faculty/evaluation-queue" 
               className="flex-1 py-3 bg-secondary text-on-secondary font-black text-[10px] text-center rounded-xl hover:shadow-md transition-all shadow-sm active:scale-95 flex items-center justify-center gap-1 uppercase tracking-wider"
             >
-              <span className="material-symbols-outlined text-sm">pipeline</span> Queue Simulator
+              <span className="material-symbols-outlined text-sm">pipeline</span> Evaluation Queue
             </Link>
           </div>
         </div>
@@ -239,45 +297,53 @@ export const FacultyDashboard: React.FC = () => {
       <div className="glass-card rounded-2xl border-outline-variant/30 overflow-hidden shadow-sm bg-white dark:bg-surface-container">
         <div className="px-6 py-4 border-b border-outline-variant/30 bg-surface-container-low flex justify-between items-center">
           <h3 className="font-bold text-sm">Actionable Review Queue</h3>
-          <Link to="/faculty/evaluation-queue" className="text-xs text-primary font-bold hover:underline">
-            All pending Submissions ({stats.pendingEvaluations})
+          <Link to="/faculty/evaluations?view=pending" className="text-xs text-primary font-bold hover:underline">
+            All pending submissions ({stats.pendingEvaluations})
           </Link>
         </div>
 
-        {filteredPending.length === 0 ? (
-          <p className="p-8 text-xs text-outline text-center">No pending answer sheets flagged for review under selected subject filter.</p>
+        {recentSubmissions.length === 0 ? (
+          <p className="p-8 text-xs text-outline text-center">No pending answer sheets flagged for review under the selected subject filter.</p>
         ) : (
           <div className="overflow-x-auto custom-scrollbar">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-surface-container text-on-surface-variant font-semibold text-[11px] uppercase tracking-wider border-b border-outline-variant/20">
                   <th className="px-6 py-3">Student Name</th>
-                  <th className="px-6 py-3">Subject ID</th>
-                  <th className="px-6 py-3">Submission status</th>
+                  <th className="px-6 py-3">Subject</th>
+                  <th className="px-6 py-3">Submission Status</th>
                   <th className="px-6 py-3 text-right">Audit</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-outline-variant/10 text-xs text-on-surface-variant">
-                {filteredPending.map((s: any) => (
+                {recentSubmissions.map((s: any) => (
                   <tr key={s._id} className="hover:bg-primary/5 transition-colors">
                     <td className="px-6 py-4">
-                      <span className="font-bold text-on-surface block">{s.student?.name}</span>
-                      <span className="text-[10px] text-outline mt-0.5">{s.uploadedFileName || 'Scanned file'}</span>
+                      <span className="font-bold text-on-surface block">{s.student?.name || 'Student'}</span>
+                      <span className="text-[10px] text-outline mt-0.5">{s.uploadedFileName || (s.submissionType === 'DIGITAL' ? 'Digital Answer Pad' : 'Uploaded Answer Sheet')}</span>
                     </td>
-                    <td className="px-6 py-4 font-semibold text-on-surface">{s.subject?.code || s.subject || 'N/A'}</td>
+                    <td className="px-6 py-4 font-semibold text-on-surface">{s.subject?.code || s.subject?.name || 'N/A'}</td>
                     <td className="px-6 py-4">
                       <div className="flex items-center gap-1.5">
-                        <span className={`w-2 h-2 rounded-full ${s.submissionStatus === 'Faculty Review' ? 'bg-orange-500' : 'bg-green-500'}`} />
-                        <span className="font-semibold text-on-surface">{s.submissionStatus}</span>
+                        <span className={`w-2 h-2 rounded-full ${s.submissionStatus === 'Faculty Review' || s.submissionStatus === 'Under Evaluation' ? 'bg-orange-500' : 'bg-green-500'}`} />
+                        <span className="font-semibold text-on-surface">{s.submissionStatus || s.processingStatus}</span>
                       </div>
                     </td>
                     <td className="px-6 py-4 text-right">
-                      <Link 
-                        to={`/faculty/pending/${s._id}`} 
-                        className="px-3 py-1.5 bg-secondary text-white rounded-xl font-bold font-label-md text-[11px]"
-                      >
-                        Grade & Verify
-                      </Link>
+                      <div className="flex items-center justify-end gap-2">
+                        <Link
+                          to={`/faculty/answer-sheets/${s._id}`}
+                          className="px-2.5 py-1.5 bg-surface-container border border-outline-variant/40 text-on-surface rounded-xl font-bold text-[11px] hover:border-primary"
+                        >
+                          Inspect Scan
+                        </Link>
+                        <Link 
+                          to={`/faculty/pending/${s._id}`} 
+                          className="px-3 py-1.5 bg-secondary text-white rounded-xl font-bold text-[11px]"
+                        >
+                          Grade & Verify
+                        </Link>
+                      </div>
                     </td>
                   </tr>
                 ))}

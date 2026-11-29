@@ -167,31 +167,72 @@ export const getAllExams = async (query = {}, userId, userRole) => {
 
   const mongoQuery = { isDeleted: { $ne: true } };
 
-  // Faculty only sees their own exams
+  // Faculty sees exams they created or exams linked to their assigned subjects
   if (userRole === ROLES.FACULTY) {
-    mongoQuery.createdBy = userId;
+    const facultySubjects = await Subject.find({ faculty: userId, isDeleted: false }).select("_id");
+    const facultySubjectIds = facultySubjects.map((s) => s._id);
+    mongoQuery.$or = [{ createdBy: userId }, { subject: { $in: facultySubjectIds } }];
   }
 
-  if (search) {
-    mongoQuery.title = { $regex: search, $options: "i" };
+  if (search && typeof search === "string") {
+    const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const searchCond = {
+      $or: [
+        { title: { $regex: escapedSearch, $options: "i" } },
+        { examCode: { $regex: escapedSearch, $options: "i" } },
+      ],
+    };
+    if (mongoQuery.$or) {
+      mongoQuery.$and = [{ $or: mongoQuery.$or }, searchCond];
+      delete mongoQuery.$or;
+    } else {
+      Object.assign(mongoQuery, searchCond);
+    }
   }
 
-  if (subject) {
+  if (subject && typeof subject === "string") {
     mongoQuery.subject = subject;
   }
 
-  if (examType) {
+  if (examType && typeof examType === "string") {
     mongoQuery.examType = examType;
   }
 
-  Object.assign(mongoQuery, filters);
+  if (filters.examStatus && typeof filters.examStatus === "string") {
+    mongoQuery.examStatus = filters.examStatus;
+  }
+
+  if (filters.answerKeyStatus && typeof filters.answerKeyStatus === "string") {
+    mongoQuery.answerKeyStatus = filters.answerKeyStatus;
+  }
+
+  if (filters.semester !== undefined && filters.semester !== "") {
+    const semNum = Number(filters.semester);
+    if (!Number.isNaN(semNum)) {
+      mongoQuery.semester = semNum;
+    }
+  }
+
+  const allowedSorts = new Set([
+    "createdAt",
+    "-createdAt",
+    "examDate",
+    "-examDate",
+    "title",
+    "-title",
+    "totalMarks",
+    "-totalMarks",
+    "examStatus",
+    "-examStatus",
+  ]);
+  const safeSort = allowedSorts.has(sort) ? sort : "-createdAt";
 
   const skip = (Number(page) - 1) * Number(limit);
   const limitNum = Number(limit);
 
   const total = await Exam.countDocuments(mongoQuery);
   const data = await Exam.find(mongoQuery)
-    .sort(sort)
+    .sort(safeSort)
     .skip(skip)
     .limit(limitNum)
     .populate("subject", "name code semester")
@@ -306,6 +347,21 @@ export const deleteExam = async (id, userId) => {
     exam.createdBy.toString() !== userId.toString()
   ) {
     throw new ApiError(STATUS_CODES.FORBIDDEN, "Access denied. You do not own this exam.");
+  }
+
+  // Check for existing active student submissions before deleting
+  if (mongoose.models.AnswerSheet) {
+    const AnswerSheet = mongoose.model("AnswerSheet");
+    const activeSubmissions = await AnswerSheet.countDocuments({
+      exam: id,
+      isDeleted: { $ne: true },
+    });
+    if (activeSubmissions > 0) {
+      throw new ApiError(
+        STATUS_CODES.CONFLICT,
+        `Cannot delete exam because ${activeSubmissions} student answer sheet(s) are linked to it. Archive or mark it Completed instead.`
+      );
+    }
   }
 
   exam.isDeleted = true;

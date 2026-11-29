@@ -49,7 +49,7 @@ export const getSuggestionDetails = asyncHandler(async (req, res) => {
   if (req.user.role === "student") {
     throw new ApiError(STATUS_CODES.FORBIDDEN, "Students are not authorized to view suggestion evidence.");
   }
-  const data = await improvementService.getSuggestionEvidenceAndCompare(req.params.id);
+  const data = await improvementService.getSuggestionEvidenceAndCompare(req.params.id, req.user);
   return sendSuccess(res, STATUS_CODES.OK, "Suggestion evidence and comparison payload retrieved successfully", data);
 });
 

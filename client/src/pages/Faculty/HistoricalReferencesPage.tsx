@@ -1,7 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import historicalEvaluationService, { HistoricalEvaluationRecord } from '../../services/historicalEvaluation.service';
+import { getErrorMessage } from '../../utils/fileDownload';
 
-export const HistoricalReferencesPage: React.FC = () => {
+interface HistoricalReferencesPageProps {
+  embedded?: boolean;
+}
+
+export const HistoricalReferencesPage: React.FC<HistoricalReferencesPageProps> = ({ embedded = false }) => {
   const [references, setReferences] = useState<HistoricalEvaluationRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -48,14 +53,15 @@ export const HistoricalReferencesPage: React.FC = () => {
         limit: 15,
       });
 
-      if (res.data) {
-        setReferences(res.data.references || []);
-        if (res.data.pagination) {
-          setTotalPages(res.data.pagination.totalPages || 1);
+      const payload = (res as any)?.references ? res : (res as any)?.data || res;
+      if (payload) {
+        setReferences(payload.references || []);
+        if (payload.pagination) {
+          setTotalPages(payload.pagination.totalPages || 1);
         }
       }
     } catch (err: any) {
-      const msg = err.response?.data?.message || err.message || 'Failed to fetch historical evaluation references';
+      const msg = getErrorMessage(err, 'Failed to fetch historical evaluation references');
       setError(msg);
     } finally {
       setLoading(false);
@@ -71,17 +77,17 @@ export const HistoricalReferencesPage: React.FC = () => {
     setUpdating(true);
     setActionError(null);
     try {
-      const res = await historicalEvaluationService.updateStatus(selectedRef._id, status, statusComment);
-      if (res.data || res.success) {
+      const res: any = await historicalEvaluationService.updateStatus(selectedRef._id, status, statusComment);
+      if (res) {
         setSelectedRef(null);
         setActionStatus(null);
         setStatusComment('');
         fetchReferences();
       } else {
-        throw new Error(res.message || 'Failed to update reference status');
+        throw new Error('Failed to update reference status');
       }
     } catch (err: any) {
-      const msg = err.response?.data?.message || err.message || 'Status update failed';
+      const msg = getErrorMessage(err, 'Status update failed');
       setActionError(msg);
     } finally {
       setUpdating(false);
@@ -89,25 +95,27 @@ export const HistoricalReferencesPage: React.FC = () => {
   };
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6 text-left">
+    <div className={embedded ? 'space-y-6 text-left' : 'p-6 max-w-7xl mx-auto space-y-6 text-left'}>
       {/* Page Header */}
-      <div className="flex flex-wrap justify-between items-center gap-4 bg-white dark:bg-surface-container p-6 rounded-3xl border border-outline-variant/20 shadow-sm">
-        <div>
-          <span className="text-[10px] text-secondary font-black uppercase tracking-widest block">Phase 3F — Faculty Curated Reference Repository</span>
-          <h1 className="text-2xl font-black text-on-surface font-display mt-0.5">Historical Evaluation References</h1>
-          <p className="text-xs text-outline mt-1 font-body-sm">
-            Curate, review, and approve high-quality evaluation references to serve as evidence for future AI evaluation pipelines.
-          </p>
-        </div>
+      {!embedded && (
+        <div className="flex flex-wrap justify-between items-center gap-4 bg-white dark:bg-surface-container p-6 rounded-3xl border border-outline-variant/20 shadow-sm">
+          <div>
+            <span className="text-[10px] text-secondary font-black uppercase tracking-widest block">Faculty Curated Reference Repository</span>
+            <h1 className="text-2xl font-black text-on-surface font-display mt-0.5">Historical Evaluation References</h1>
+            <p className="text-xs text-outline mt-1 font-body-sm">
+              Curate, review, and approve high-quality evaluation references to serve as evidence for future AI evaluation pipelines.
+            </p>
+          </div>
 
-        <button
-          onClick={fetchReferences}
-          className="px-4 py-2 bg-surface-container-high hover:bg-surface-container-highest text-on-surface font-extrabold text-xs rounded-xl border border-outline-variant/30 flex items-center gap-1.5 cursor-pointer"
-        >
-          <span className="material-symbols-outlined text-sm">refresh</span>
-          <span>Refresh</span>
-        </button>
-      </div>
+          <button
+            onClick={fetchReferences}
+            className="px-4 py-2 bg-surface-container-high hover:bg-surface-container-highest text-on-surface font-extrabold text-xs rounded-xl border border-outline-variant/30 flex items-center gap-1.5 cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-sm">refresh</span>
+            <span>Refresh</span>
+          </button>
+        </div>
+      )}
 
       {/* Filter Bar */}
       <div className="bg-white dark:bg-surface-container p-5 rounded-2xl border border-outline-variant/20 shadow-xs grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 text-xs">

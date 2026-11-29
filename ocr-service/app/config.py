@@ -11,29 +11,57 @@ load_dotenv(dotenv_path=BASE_DIR / ".env")
 if (BASE_DIR.parent / ".env").exists():
     load_dotenv(dotenv_path=BASE_DIR.parent / ".env")
 
-# Auto-detect AWS credentials from textract credential file if present
-def _load_textract_file() -> None:
-    for candidate in [BASE_DIR / "textract", BASE_DIR.parent / "textract"]:
+# Auto-detect AWS credentials from .env and textract credential file if present
+def _load_textract_file(overwrite: bool = False) -> None:
+    for candidate in [
+        BASE_DIR / ".env",
+        BASE_DIR.parent / ".env",
+        BASE_DIR / "textract",
+        BASE_DIR.parent / "textract",
+    ]:
         if candidate.exists() and candidate.is_file():
             try:
-                for line in candidate.read_text(encoding="utf-8").splitlines():
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        norm_k = k.strip().upper()
-                        norm_v = v.strip()
-                        if norm_k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION"):
-                            if not os.environ.get(norm_k):
-                                os.environ[norm_k] = norm_v
+                for line in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    norm_k = k.strip().upper()
+                    norm_v = v.strip().strip('"').strip("'")
+                    if norm_k in (
+                        "AWS_ACCESS_KEY_ID",
+                        "AWS_SECRET_ACCESS_KEY",
+                        "AWS_SESSION_TOKEN",
+                        "AWS_REGION",
+                        "AWS_DEFAULT_REGION",
+                    ):
+                        if norm_v and (overwrite or not os.environ.get(norm_k)):
+                            os.environ[norm_k] = norm_v
             except Exception:
                 pass
 
-_load_textract_file()
+_load_textract_file(overwrite=False)
 
 class Settings(BaseModel):
     """
     Application settings model using Pydantic for validation and type enforcement.
     Loads configurations from environment variables or defaults.
     """
+    def reload_aws_credentials(self) -> None:
+        """
+        Refreshes temporary AWS Academy credentials (including AWS_SESSION_TOKEN)
+        from environment and credential files without hardcoding or logging secret values.
+        """
+        _load_textract_file(overwrite=True)
+        self.AWS_ACCESS_KEY_ID = (os.getenv("AWS_ACCESS_KEY_ID") or "").strip() or None
+        self.AWS_SECRET_ACCESS_KEY = (os.getenv("AWS_SECRET_ACCESS_KEY") or "").strip() or None
+        self.AWS_SESSION_TOKEN = (os.getenv("AWS_SESSION_TOKEN") or "").strip() or None
+        self.AWS_REGION = (
+            os.getenv("AWS_REGION")
+            or os.getenv("AWS_DEFAULT_REGION")
+            or self.AWS_REGION
+            or "us-east-1"
+        ).strip()
     SERVICE_NAME: str = "OCR Service"
     VERSION: str = "1.0.0"
     
@@ -59,31 +87,19 @@ class Settings(BaseModel):
     OUTPUT_DIR: Path = BASE_DIR / "outputs"
     LOG_DIR: Path = BASE_DIR / "logs"
 
-    # Handwriting Recognition Settings
+    # Handwriting Recognition Settings (Amazon Textract default, PaddleOCR secondary)
     HWR_PROVIDER: str = os.getenv("HWR_PROVIDER", "textract")
+    HWR_SECONDARY_PROVIDER: str = os.getenv("HWR_SECONDARY_PROVIDER", "paddle")
     PADDLE_MODEL: str = os.getenv("PADDLE_MODEL", "en_PP-OCRv5_mobile_rec")
+    PADDLE_LANG: str = os.getenv("PADDLE_LANG", "en")
+    PADDLE_USE_ANGLE_CLS: bool = os.getenv("PADDLE_USE_ANGLE_CLS", "True").lower() in ("true", "1", "t", "yes")
+    PADDLE_USE_GPU: bool = os.getenv("PADDLE_USE_GPU", "False").lower() in ("true", "1", "t", "yes")
 
     # Amazon Textract Handwriting Recognition Settings
     AWS_REGION: str = os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", "us-east-1"))
     AWS_ACCESS_KEY_ID: str | None = os.getenv("AWS_ACCESS_KEY_ID", None)
     AWS_SECRET_ACCESS_KEY: str | None = os.getenv("AWS_SECRET_ACCESS_KEY", None)
     AWS_SESSION_TOKEN: str | None = os.getenv("AWS_SESSION_TOKEN", None)
-
-    # Google Cloud Vision Handwriting Recognition Settings
-    GOOGLE_CLOUD_PROJECT_ID: str | None = os.getenv("GOOGLE_CLOUD_PROJECT_ID", None)
-    GOOGLE_APPLICATION_CREDENTIALS: str | None = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", None)
-    GOOGLE_VISION_LANGUAGE_HINT: str | None = os.getenv("GOOGLE_VISION_LANGUAGE_HINT", None)
-    GOOGLE_VISION_TIMEOUT_SECONDS: float = float(os.getenv("GOOGLE_VISION_TIMEOUT_SECONDS", "30.0"))
-
-    # Legacy Azure AI Vision Read (v3.2) settings — retained for backward compatibility.
-    AZURE_ENDPOINT: str | None = os.getenv("AZURE_ENDPOINT", None)
-    AZURE_API_KEY: str | None = os.getenv("AZURE_API_KEY", None)
-    AZURE_TIMEOUT: float = float(os.getenv("AZURE_TIMEOUT", "10.0"))
-
-    # Azure AI Document Intelligence settings (prebuilt-read model) used by AzureProvider.
-    AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT: str | None = os.getenv("AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT", None)
-    AZURE_DOCUMENT_INTELLIGENCE_KEY: str | None = os.getenv("AZURE_DOCUMENT_INTELLIGENCE_KEY", None)
-    AZURE_DOCUMENT_INTELLIGENCE_MODEL: str = os.getenv("AZURE_DOCUMENT_INTELLIGENCE_MODEL", "prebuilt-read")
 
     # AI Evaluation Settings
     LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "mock")
@@ -156,8 +172,10 @@ class Settings(BaseModel):
         if not v:
             return "textract"
         prov = v.lower().strip()
-        if prov not in ("mock", "azure", "paddle", "paddleocr", "google_vision", "easyocr", "textract"):
-            raise ValueError(f"Unsupported OCR provider: {v}. Must be 'textract', 'paddleocr', 'paddle', 'mock', 'azure', 'google_vision', or 'easyocr'")
+        if prov not in ("textract", "paddle", "paddleocr", "hybrid", "easyocr", "mock"):
+            raise ValueError(
+                f"Unsupported OCR provider: {v}. Must be 'textract' (default) or 'paddle' / 'paddleocr' (secondary)."
+            )
         return prov
 
     @field_validator("LLM_PROVIDER")

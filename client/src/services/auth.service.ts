@@ -39,6 +39,11 @@ export const authService = {
   },
 
   getMe: async (): Promise<User | null> => {
+    const token = localStorage.getItem('gradeai_token');
+    if (!token) {
+      localStorage.removeItem('gradeai_user');
+      return null;
+    }
     try {
       const response = await apiClient.get<any, any>(API_ENDPOINTS.AUTH.ME);
       const user = response.data?.user || response.data;
@@ -47,8 +52,7 @@ export const authService = {
         return user;
       }
       return null;
-    } catch (err) {
-      console.error('Failed to retrieve session from server', err);
+    } catch {
       const stored = localStorage.getItem('gradeai_user');
       if (stored) {
         try {
@@ -81,7 +85,11 @@ export const authService = {
     const method = isStudent ? 'patch' : 'put';
 
     const response = await apiClient[method]<any, any>(endpoint, data, { headers });
-    const user = response.data?.user || response.data;
+    const rawUser = response.data?.user || response.data;
+    const user = {
+      ...storedUser,
+      ...(rawUser && typeof rawUser === 'object' ? rawUser : {}),
+    };
     localStorage.setItem('gradeai_user', JSON.stringify(user));
     return user;
   },

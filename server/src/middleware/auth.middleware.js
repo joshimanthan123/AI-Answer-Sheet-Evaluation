@@ -28,8 +28,8 @@ const auth = asyncHandler(async (req, res, next) => {
     // Verify access token
     const decoded = jwt.verify(token, env.JWT.ACCESS_SECRET);
 
-    // In dev, if MONGODB fails to connect and we run in Mock Mode, mock authentication check
-    const isMockDB = env.NODE_ENV !== "production" && mongooseConnectionStateIsMock();
+    // If MONGODB is not connected and we run in Mock Mode, mock authentication check
+    const isMockDB = mongooseConnectionStateIsMock();
 
     let user;
     if (isMockDB) {
@@ -62,12 +62,6 @@ const auth = asyncHandler(async (req, res, next) => {
 
 // Helper checking if db is disconnected and in mock mode
 function mongooseConnectionStateIsMock() {
-  // If the env runs and db.js has updated the databaseState
-  import("../config/db.js")
-    .then((dbModule) => {
-      return dbModule.databaseState.includes("Mock");
-    })
-    .catch(() => false);
   return process.env.DB_MOCK_FALLBACK === "true" || !mongooseConnected();
 }
 
@@ -77,7 +71,6 @@ function mongooseConnected() {
 
 function mongooseConnectionReadyState() {
   try {
-    // Dynamic import inside JS standard or check mongoose state
     return mongoose?.connection?.readyState || 0;
   } catch {
     return 0;

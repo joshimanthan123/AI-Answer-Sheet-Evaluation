@@ -101,7 +101,13 @@ def parse_question_number(line: str) -> Optional[Tuple[str, str]]:
             norm = f"Q{num}({letter})"
             return orig_stripped[:sub_match.end()].strip(), norm
 
-    # Priority 5: Numeric headers (e.g. 1. or 2) )
+    # Priority 5: Numeric headers (e.g. '1.', '2)', '(10) Topic', '(13)* Chemical', '*(14) Iron')
+    paren_num_match = re.match(r'^[\*\-\s]*\(\s*([0-9]+)\s*\)\s*[\*.\-:\s]*', cleaned)
+    if paren_num_match:
+        num = paren_num_match.group(1)
+        norm = f"Q{num}"
+        return orig_stripped[:paren_num_match.end()].strip(), norm
+
     num_match = re.match(r'^([0-9]+)\b\s*[.\)\-:]+', cleaned)
     if num_match:
         num = num_match.group(1)
@@ -136,3 +142,39 @@ def parse_question_number(line: str) -> Optional[Tuple[str, str]]:
             return orig_stripped[:roman_match.end()].strip(), norm
 
     return None
+
+
+class QuestionMatch:
+    def __init__(
+        self,
+        question_number: str,
+        normalized_question_number: str,
+        original_header: str,
+        trailing_text: str = "",
+        priority: int = 1,
+    ):
+        self.question_number = question_number
+        self.normalized_question_number = normalized_question_number
+        self.original_header = original_header
+        self.trailing_text = trailing_text
+        self.priority = priority
+
+
+class QuestionDetector:
+    @staticmethod
+    def detect(line: str) -> Optional[QuestionMatch]:
+        res = parse_question_number(line)
+        if not res:
+            return None
+        orig_header, norm_q = res
+        orig_stripped = line.strip()
+        trailing = orig_stripped[len(orig_header):].strip() if len(orig_stripped) >= len(orig_header) else ""
+        q_num = norm_q[1:] if norm_q.startswith("Q") else norm_q
+        return QuestionMatch(
+            question_number=q_num,
+            normalized_question_number=norm_q,
+            original_header=orig_header,
+            trailing_text=trailing,
+            priority=1,
+        )
+

@@ -5,6 +5,7 @@ import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import answerSheetService from '../../services/answerSheet.service';
 import evaluationService from '../../services/evaluation.service';
 import { examService, Exam } from '../../services/exam.service';
+import { getErrorMessage } from '../../utils/fileDownload';
 
 interface AnswerSheet {
   _id: string;
@@ -40,6 +41,8 @@ export const AnswerSheets: React.FC = () => {
   const [studentIdentifier, setStudentIdentifier] = useState('');
   const [evaluatingSheetId, setEvaluatingSheetId] = useState<string | null>(null);
   const [evaluatingBulk, setEvaluatingBulk] = useState(false);
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [deletingSheet, setDeletingSheet] = useState(false);
   
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pollIntervalRef = useRef<any>(null);
@@ -56,7 +59,7 @@ export const AnswerSheets: React.FC = () => {
       }
     } catch (err: any) {
       console.error('Error fetching exam / sheets:', err);
-      addToast('Failed to retrieve answer sheets list.', 'error');
+      addToast(getErrorMessage(err, 'Failed to retrieve answer sheets list.'), 'error');
     } finally {
       setLoading(false);
     }
@@ -131,7 +134,7 @@ export const AnswerSheets: React.FC = () => {
       }
     } catch (err: any) {
       console.error('Upload failed:', err);
-      addToast(err.response?.data?.message || 'Error occurred during file ingestion.', 'error');
+      addToast(getErrorMessage(err, 'Error occurred during file ingestion.'), 'error');
     } finally {
       setUploading(false);
       setUploadProgress(0);
@@ -148,22 +151,27 @@ export const AnswerSheets: React.FC = () => {
         addToast(res.message || 'Failed to trigger retry.', 'error');
       }
     } catch (err: any) {
-      addToast(err.response?.data?.message || 'Error triggering retry processes.', 'error');
+      addToast(getErrorMessage(err, 'Error triggering retry processes.'), 'error');
     }
   };
 
-  const handleDelete = async (sheetId: string) => {
-    if (!window.confirm('Are you sure you want to delete this answer sheet and all of its processed pages?')) return;
+  const confirmDeleteSheet = async () => {
+    if (!deleteTargetId) return;
     try {
-      const res: any = await answerSheetService.deleteAnswerSheet(sheetId);
+      setDeletingSheet(true);
+      const res: any = await answerSheetService.deleteAnswerSheet(deleteTargetId);
       if (res && res.success) {
         addToast('Answer sheet deleted successfully.', 'success');
-        setSheets(prev => prev.filter(s => s._id !== sheetId));
+        setSheets(prev => prev.filter(s => s._id !== deleteTargetId));
       } else {
         addToast(res.message || 'Failed to delete record.', 'error');
       }
+      setDeleteTargetId(null);
     } catch (err: any) {
-      addToast(err.response?.data?.message || 'Error deleting answer sheet.', 'error');
+      addToast(getErrorMessage(err, 'Error deleting answer sheet.'), 'error');
+      setDeleteTargetId(null);
+    } finally {
+      setDeletingSheet(false);
     }
   };
 
@@ -175,7 +183,7 @@ export const AnswerSheets: React.FC = () => {
       fetchSheetsSilent();
     } catch (err: any) {
       console.error(err);
-      addToast(err.response?.data?.message || 'Failed to start AI evaluation.', 'error');
+      addToast(getErrorMessage(err, 'Failed to start AI evaluation.'), 'error');
     } finally {
       setEvaluatingSheetId(null);
     }
@@ -192,7 +200,7 @@ export const AnswerSheets: React.FC = () => {
       fetchSheetsSilent();
     } catch (err: any) {
       console.error(err);
-      addToast(err.response?.data?.message || 'Failed to start bulk AI evaluation.', 'error');
+      addToast(getErrorMessage(err, 'Failed to start bulk AI evaluation.'), 'error');
     } finally {
       setEvaluatingBulk(false);
     }
@@ -306,8 +314,8 @@ export const AnswerSheets: React.FC = () => {
         </Link>
 
         <button
-          onClick={() => handleDelete(sheet._id)}
-          className="px-2 py-1 border border-outline-variant/35 text-error rounded font-bold uppercase text-[9px] hover:bg-rose-50 dark:hover:bg-rose-950/20 active:scale-95 transition inline-flex items-center gap-0.5"
+          onClick={() => setDeleteTargetId(sheet._id)}
+          className="px-2 py-1 border border-outline-variant/35 text-error rounded font-bold uppercase text-[9px] hover:bg-rose-50 dark:hover:bg-rose-950/20 active:scale-95 transition inline-flex items-center gap-0.5 cursor-pointer"
           disabled={isOCRProcessing}
         >
           <span className="material-symbols-outlined text-[10px]">delete</span>
@@ -478,6 +486,11 @@ export const AnswerSheets: React.FC = () => {
                           }`}>
                             {sheet.processingStatus}
                           </span>
+                          {sheet.processingStatus === 'failed' && sheet.errorMessage && (
+                            <p className="text-[9px] text-rose-600 mt-1 max-w-[160px] leading-snug" title={sheet.errorMessage}>
+                              {sheet.errorMessage}
+                            </p>
+                          )}
                         </td>
                         <td className="py-3 pr-2">
                           {renderEvaluationStatus(sheet)}
@@ -495,6 +508,34 @@ export const AnswerSheets: React.FC = () => {
         </div>
 
       </div>
+
+      {deleteTargetId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+          <div className="bg-white dark:bg-surface-container max-w-sm w-full rounded-2xl shadow-xl border border-outline-variant/30 p-6 text-center text-xs">
+            <span className="material-symbols-outlined text-4xl text-error mb-2">warning</span>
+            <h3 className="font-bold text-base text-on-surface mb-2">Delete Answer Sheet?</h3>
+            <p className="text-outline leading-relaxed mb-6">
+              Are you sure you want to delete this answer sheet and all of its processed pages and OCR records?
+            </p>
+            <div className="flex justify-center gap-3">
+              <button
+                onClick={() => setDeleteTargetId(null)}
+                disabled={deletingSheet}
+                className="px-4 py-2 bg-outline-variant/20 hover:bg-outline-variant/35 rounded-xl font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={confirmDeleteSheet}
+                disabled={deletingSheet}
+                className="px-4 py-2 bg-error text-on-error rounded-xl font-bold cursor-pointer hover:opacity-90 disabled:opacity-60"
+              >
+                {deletingSheet ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
     </div>
   );

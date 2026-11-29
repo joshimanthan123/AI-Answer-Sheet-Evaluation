@@ -14,7 +14,11 @@ from app.dependencies import (
     get_current_user_id,
     get_current_user_role
 )
-from app.core.exceptions import AnswerSheetAccessDenied, UnsupportedAnswerSheetFormat
+from app.core.exceptions import (
+    AnswerSheetAccessDenied,
+    AnswerSheetNotFound,
+    UnsupportedAnswerSheetFormat,
+)
 
 student_router = APIRouter(prefix="/api/v1", tags=["Student Answer Sheets"])
 faculty_router = APIRouter(prefix="/api/v1", tags=["Faculty Answer Sheets"])

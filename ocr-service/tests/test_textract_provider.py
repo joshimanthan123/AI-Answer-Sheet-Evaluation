@@ -301,6 +301,32 @@ class TestTextractProvider(unittest.TestCase):
         self.assertIn("Textract HWR Engine failure", error_msg_denied)
         self.assertIn("access denied", error_msg_denied.lower())
 
+    @patch("app.providers.textract_provider._build_client")
+    def test_expired_token_resets_cached_client_for_credential_refresh(self, mock_build_client):
+        """Regression test: ExpiredToken resets cached boto3 client so refreshed temporary AWS Academy credentials work on retry."""
+        expired_client = MagicMock()
+        expired_client.detect_document_text.side_effect = make_client_error(
+            "ExpiredTokenException", "The security token included in the request is expired"
+        )
+        fresh_client = MagicMock()
+        fresh_client.detect_document_text.return_value = make_textract_response([
+            ("Recovered after credential refresh", 96.5),
+        ])
+        mock_build_client.side_effect = [expired_client, fresh_client]
+
+        provider = TextractHWRProvider(region_name="us-east-1")
+        with self.assertRaises(TextractProviderError) as ctx:
+            provider.recognize(self.image, page_num=1)
+
+        self.assertIn("expired", str(ctx.exception).lower())
+        self.assertIsNone(provider._client)
+
+        # Retry after credential refresh must build a fresh client and succeed
+        recovered = provider.recognize(self.image, page_num=1)
+        self.assertEqual(len(recovered.lines), 1)
+        self.assertEqual(recovered.lines[0].text, "Recovered after credential refresh")
+        self.assertEqual(mock_build_client.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

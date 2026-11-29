@@ -98,29 +98,28 @@ export const resultsService = {
     return resData.data || resData;
   },
 
-  downloadExamSummaryReport: (examId: string): void => {
-    // Open in a new window/tab to trigger printing
-    const token = localStorage.getItem('token');
-    const url = `${apiClient.defaults.baseURL || ''}/v1/exams/${examId}/results/report?token=${token || ''}`;
-    window.open(url, '_blank');
+  downloadExamSummaryReport: async (examId: string): Promise<void> => {
+    const { downloadAuthenticatedFile } = await import('../utils/fileDownload');
+    await downloadAuthenticatedFile(
+      `/v1/exams/${examId}/results/report`,
+      `exam-summary-report-${examId}.html`
+    );
   },
 
-  downloadIndividualReport: (evaluationId: string): void => {
-    const token = localStorage.getItem('token');
-    const url = `${apiClient.defaults.baseURL || ''}/v1/evaluations/${evaluationId}/report?token=${token || ''}`;
-    window.open(url, '_blank');
+  downloadIndividualReport: async (evaluationId: string): Promise<void> => {
+    const { downloadAuthenticatedFile } = await import('../utils/fileDownload');
+    await downloadAuthenticatedFile(
+      `/v1/evaluations/${evaluationId}/report`,
+      `student-evaluation-report-${evaluationId}.html`
+    );
   },
 
-  exportExamResultsCSV: (examId: string): void => {
-    const token = localStorage.getItem('token');
-    const url = `${apiClient.defaults.baseURL || ''}/v1/exams/${examId}/results/export?token=${token || ''}`;
-    // Trigger download
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', `results-${examId}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  exportExamResultsCSV: async (examId: string): Promise<void> => {
+    const { downloadAuthenticatedFile } = await import('../utils/fileDownload');
+    await downloadAuthenticatedFile(
+      `/v1/exams/${examId}/results/export`,
+      `results-${examId}.csv`
+    );
   },
 
   getPublishableResults: async (params: any = {}): Promise<{ data: any[]; pagination: any }> => {

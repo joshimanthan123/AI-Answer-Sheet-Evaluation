@@ -31,8 +31,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         const currentUser = await authService.getMe();
         setUser(currentUser);
-      } catch (err) {
-        console.error('Failed to load user', err);
+      } catch {
+        setUser(null);
       } finally {
         setLoading(false);
       }

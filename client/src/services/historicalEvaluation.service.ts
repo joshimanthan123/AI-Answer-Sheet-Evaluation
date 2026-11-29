@@ -49,54 +49,61 @@ export const historicalEvaluationService = {
    * Create historical reference snapshot from finalized answer sheet
    */
   createReference: async (answerSheetId: string, answerIds: string[]) => {
-    const res = await api.post('/historical-evaluations', {
+    const res: any = await api.post('/historical-evaluations', {
       answerSheetId,
       answerIds,
     });
-    return res.data;
+    return res?.data ?? res;
   },
 
   /**
    * Get filtered historical references
    */
   getReferences: async (params?: HistoricalFilterParams) => {
-    const res = await api.get('/historical-evaluations', { params });
-    return res.data;
+    const res: any = await api.get('/historical-evaluations', { params });
+    const payload = res?.data ?? res;
+    if (payload && Array.isArray(payload.references)) {
+      return payload;
+    }
+    if (payload?.data && Array.isArray(payload.data.references)) {
+      return payload.data;
+    }
+    return { references: Array.isArray(payload) ? payload : [], pagination: { total: 0, page: 1, limit: 15, totalPages: 1 } };
   },
 
   /**
    * Get single reference detail by ID
    */
   getReferenceById: async (id: string) => {
-    const res = await api.get(`/historical-evaluations/${id}`);
-    return res.data;
+    const res: any = await api.get(`/historical-evaluations/${id}`);
+    return res?.data?.data ?? res?.data ?? res;
   },
 
   /**
    * Update reference status (approved, rejected, archived)
    */
   updateStatus: async (id: string, status: 'approved' | 'rejected' | 'archived', comment?: string) => {
-    const res = await api.patch(`/historical-evaluations/${id}/status`, {
+    const res: any = await api.patch(`/historical-evaluations/${id}/status`, {
       status,
       comment,
     });
-    return res.data;
+    return res?.data?.data ?? res?.data ?? res;
   },
 
   /**
    * Get question reference evidence and borderline status
    */
   getQuestionReferenceEvidence: async (answerSheetId: string, questionId: string) => {
-    const res = await api.get(`/evaluations/v1/answersheet/${answerSheetId}/questions/${questionId}/references`);
-    return res.data;
+    const res: any = await api.get(`/v1/evaluation/answersheet/${answerSheetId}/questions/${questionId}/references`);
+    return res?.data?.data ?? res?.data ?? res;
   },
 
   /**
    * Trigger reference-aware evaluation for a specific question
    */
   triggerReferenceAwareEvaluation: async (answerSheetId: string, questionId: string) => {
-    const res = await api.post(`/evaluations/v1/answersheet/${answerSheetId}/questions/${questionId}/reference-aware`);
-    return res.data;
+    const res: any = await api.post(`/v1/evaluation/answersheet/${answerSheetId}/questions/${questionId}/reference-aware`);
+    return res?.data?.data ?? res?.data ?? res;
   },
 };
 

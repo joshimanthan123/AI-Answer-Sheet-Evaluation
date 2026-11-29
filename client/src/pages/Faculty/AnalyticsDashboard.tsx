@@ -17,12 +17,25 @@ import analyticsService, {
   ConsolidatedAnalytics,
   ReviewCommentItem,
 } from '../../services/analytics.service';
+import { useNotifications } from '../../context/NotificationContext';
+import { getErrorMessage } from '../../utils/fileDownload';
+import { AdvancedAnalyticsDashboard } from './AdvancedAnalyticsDashboard';
 
 const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899'];
 const CONFIDENCE_COLORS = ['#10b981', '#f59e0b', '#ef4444'];
 const AI_FACULTY_COLORS = ['#10b981', '#ef4444'];
 
-export const AnalyticsDashboard: React.FC = () => {
+interface AnalyticsDashboardProps {
+  initialMode?: 'exam' | 'advanced';
+  hideModeToggle?: boolean;
+}
+
+export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
+  initialMode = 'exam',
+  hideModeToggle = false,
+}) => {
+  const { addToast } = useNotifications();
+  const [viewMode, setViewMode] = useState<'exam' | 'advanced'>(initialMode);
   const [exams, setExams] = useState<AccessibleExam[]>([]);
   const [selectedExamId, setSelectedExamId] = useState<string>('');
   const [analytics, setAnalytics] = useState<ConsolidatedAnalytics | null>(null);
@@ -38,6 +51,10 @@ export const AnalyticsDashboard: React.FC = () => {
   const [showReviewDetailsModal, setShowReviewDetailsModal] = useState<boolean>(false);
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
 
+  useEffect(() => {
+    setViewMode(initialMode);
+  }, [initialMode]);
+
   // Load Accessible Exams on Mount
   useEffect(() => {
     const fetchExams = async () => {
@@ -51,7 +68,7 @@ export const AnalyticsDashboard: React.FC = () => {
         }
       } catch (err: any) {
         console.error('Failed to load exams for analytics:', err);
-        setError(err?.message || 'Failed to load examinations list.');
+        setError(getErrorMessage(err, 'Failed to load examinations list.'));
       } finally {
         setLoadingExams(false);
       }
@@ -61,7 +78,7 @@ export const AnalyticsDashboard: React.FC = () => {
 
   // Fetch Consolidated Analytics when selectedExamId changes
   useEffect(() => {
-    if (!selectedExamId) return;
+    if (!selectedExamId || viewMode !== 'exam') return;
 
     const fetchAnalytics = async () => {
       try {
@@ -71,34 +88,30 @@ export const AnalyticsDashboard: React.FC = () => {
         setAnalytics(data);
       } catch (err: any) {
         console.error('Failed to load evaluation analytics:', err);
-        setError(err?.message || 'Failed to compile evaluation analytics data.');
+        setError(getErrorMessage(err, 'Failed to compile evaluation analytics data.'));
       } finally {
         setLoadingAnalytics(false);
       }
     };
     fetchAnalytics();
-  }, [selectedExamId]);
+  }, [selectedExamId, viewMode]);
 
-  if (loadingExams) {
-    return (
-      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3">
-        <div className="w-10 h-10 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
-        <p className="text-sm font-semibold text-outline">Loading examinations for analytics...</p>
-      </div>
-    );
-  }
-
-  if (exams.length === 0) {
-    return (
-      <div className="bg-white dark:bg-surface-container rounded-2xl p-12 text-center border border-outline-variant/30 max-w-2xl mx-auto my-12 shadow-sm">
-        <span className="material-symbols-outlined text-6xl text-outline mb-4">analytics</span>
-        <h2 className="text-xl font-bold text-on-surface mb-2">No Examinations Available</h2>
-        <p className="text-sm text-outline mb-6">
-          There are currently no active or assigned examinations available to compile evaluation analytics.
-        </p>
-      </div>
-    );
-  }
+  const handleExport = async (format: 'pdf' | 'excel' | 'csv') => {
+    setExportMenuOpen(false);
+    if (!selectedExamId) return;
+    try {
+      if (format === 'pdf') {
+        await analyticsService.exportPDF(selectedExamId);
+      } else if (format === 'excel') {
+        await analyticsService.exportExcel(selectedExamId);
+      } else {
+        await analyticsService.exportCSV(selectedExamId);
+      }
+      addToast(`Exam analytics ${format.toUpperCase()} report downloaded.`, 'success');
+    } catch (err: any) {
+      addToast(getErrorMessage(err, `Failed to export ${format.toUpperCase()} report.`), 'error');
+    }
+  };
 
   const overview = analytics?.overview;
   const studentPerformance = analytics?.studentPerformance;
@@ -165,101 +178,136 @@ export const AnalyticsDashboard: React.FC = () => {
 
   return (
     <div className="space-y-8 animate-fadeIn">
-      {/* Top Header & Exam Selector */}
+      {/* Top Header, Mode Switcher & Exam Selector */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-outline-variant/30 pb-6">
-        <div>
-          <div className="flex items-center gap-3">
+        <div className="text-left">
+          <div className="flex items-center gap-3 flex-wrap">
             <h1 className="text-2xl font-black text-on-surface font-display">Evaluation Analytics</h1>
-            <span className="text-[10px] bg-primary/10 text-primary font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider">
-              Phase 5A
-            </span>
-          </div>
-          <p className="text-xs text-outline mt-1 font-medium">
-            Analyze student performance, question performance, AI evaluation behavior and faculty review patterns.
-          </p>
-        </div>
-
-        {/* Dropdown & Export Controls */}
-        <div className="flex items-center gap-3">
-          {/* Select Examination */}
-          <div className="flex items-center gap-2 bg-surface-container border border-outline-variant/40 rounded-xl px-3 py-1.5 shadow-sm">
-            <span className="material-symbols-outlined text-sm text-primary">assignment</span>
-            <select
-              value={selectedExamId}
-              onChange={(e) => setSelectedExamId(e.target.value)}
-              className="bg-transparent text-xs font-bold text-on-surface focus:outline-none cursor-pointer pr-4"
-            >
-              {exams.map((ex) => (
-                <option key={ex.id || ex._id} value={ex.id || ex._id} className="bg-white dark:bg-surface-container text-on-surface">
-                  {ex.title} {ex.subjectCode ? `(${ex.subjectCode})` : ''}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Export Dropdown */}
-          <div className="relative">
-            <button
-              onClick={() => setExportMenuOpen((prev) => !prev)}
-              className="px-4 py-2 bg-primary text-on-primary rounded-xl font-semibold text-xs flex items-center gap-2 shadow-sm hover:bg-primary/90 transition-all cursor-pointer active:scale-95"
-            >
-              <span className="material-symbols-outlined text-sm">download</span>
-              <span>Export Analytics</span>
-              <span className="material-symbols-outlined text-xs">arrow_drop_down</span>
-            </button>
-
-            {exportMenuOpen && (
-              <div className="absolute right-0 mt-2 w-48 bg-white dark:bg-surface-container border border-outline-variant/30 rounded-xl shadow-xl z-50 overflow-hidden text-left">
+            {!hideModeToggle && (
+              <div className="inline-flex bg-surface-container border border-outline-variant/30 rounded-xl p-1">
                 <button
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    analyticsService.exportPDF(selectedExamId);
-                  }}
-                  className="w-full px-4 py-2.5 text-xs text-on-surface hover:bg-surface-container-high flex items-center gap-2.5 font-medium border-b border-outline-variant/10"
+                  type="button"
+                  onClick={() => setViewMode('exam')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    viewMode === 'exam'
+                      ? 'bg-primary text-on-primary shadow-sm'
+                      : 'text-outline hover:text-on-surface'
+                  }`}
                 >
-                  <span className="material-symbols-outlined text-red-500 text-sm">picture_as_pdf</span>
-                  <span>Export PDF Report</span>
+                  Exam Analytics
                 </button>
                 <button
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    analyticsService.exportExcel(selectedExamId);
-                  }}
-                  className="w-full px-4 py-2.5 text-xs text-on-surface hover:bg-surface-container-high flex items-center gap-2.5 font-medium border-b border-outline-variant/10"
+                  type="button"
+                  onClick={() => setViewMode('advanced')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    viewMode === 'advanced'
+                      ? 'bg-primary text-on-primary shadow-sm'
+                      : 'text-outline hover:text-on-surface'
+                  }`}
                 >
-                  <span className="material-symbols-outlined text-emerald-600 text-sm">table_chart</span>
-                  <span>Export Excel (.xls)</span>
-                </button>
-                <button
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    analyticsService.exportCSV(selectedExamId);
-                  }}
-                  className="w-full px-4 py-2.5 text-xs text-on-surface hover:bg-surface-container-high flex items-center gap-2.5 font-medium"
-                >
-                  <span className="material-symbols-outlined text-blue-500 text-sm">csv</span>
-                  <span>Export CSV</span>
+                  Cross-Exam &amp; Trends
                 </button>
               </div>
             )}
           </div>
+          <p className="text-xs text-outline mt-1 font-medium">
+            {viewMode === 'advanced'
+              ? 'Cross-exam comparative trends, long-term performance, pipeline monitoring, and review priority intelligence.'
+              : 'Analyze student performance, question performance, AI evaluation behavior, and faculty review patterns.'}
+          </p>
         </div>
+
+        {/* Dropdown & Export Controls (Exam Mode) */}
+        {viewMode === 'exam' && exams.length > 0 && (
+          <div className="flex items-center gap-3">
+            {/* Select Examination */}
+            <div className="flex items-center gap-2 bg-surface-container border border-outline-variant/40 rounded-xl px-3 py-1.5 shadow-sm">
+              <span className="material-symbols-outlined text-sm text-primary">assignment</span>
+              <select
+                value={selectedExamId}
+                onChange={(e) => setSelectedExamId(e.target.value)}
+                className="bg-transparent text-xs font-bold text-on-surface focus:outline-none cursor-pointer pr-4"
+              >
+                {exams.map((ex) => (
+                  <option key={ex.id || ex._id} value={ex.id || ex._id} className="bg-white dark:bg-surface-container text-on-surface">
+                    {ex.title} {ex.subjectCode ? `(${ex.subjectCode})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Export Dropdown */}
+            <div className="relative">
+              <button
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+                className="px-4 py-2 bg-primary text-on-primary rounded-xl font-semibold text-xs flex items-center gap-2 shadow-sm hover:bg-primary/90 transition-all cursor-pointer active:scale-95"
+              >
+                <span className="material-symbols-outlined text-sm">download</span>
+                <span>Export Analytics</span>
+                <span className="material-symbols-outlined text-xs">arrow_drop_down</span>
+              </button>
+
+              {exportMenuOpen && (
+                <div className="absolute right-0 mt-2 w-48 bg-white dark:bg-surface-container border border-outline-variant/30 rounded-xl shadow-xl z-50 overflow-hidden text-left">
+                  <button
+                    onClick={() => handleExport('pdf')}
+                    className="w-full px-4 py-2.5 text-xs text-on-surface hover:bg-surface-container-high flex items-center gap-2.5 font-medium border-b border-outline-variant/10 cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-red-500 text-sm">picture_as_pdf</span>
+                    <span>Export PDF Report</span>
+                  </button>
+                  <button
+                    onClick={() => handleExport('excel')}
+                    className="w-full px-4 py-2.5 text-xs text-on-surface hover:bg-surface-container-high flex items-center gap-2.5 font-medium border-b border-outline-variant/10 cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-emerald-600 text-sm">table_chart</span>
+                    <span>Export Excel (.xls)</span>
+                  </button>
+                  <button
+                    onClick={() => handleExport('csv')}
+                    className="w-full px-4 py-2.5 text-xs text-on-surface hover:bg-surface-container-high flex items-center gap-2.5 font-medium cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-blue-500 text-sm">csv</span>
+                    <span>Export CSV</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
-      {error && (
-        <div className="p-4 bg-error/10 border border-error/20 rounded-xl text-error text-xs flex items-center gap-3">
-          <span className="material-symbols-outlined text-sm">error</span>
-          <span>{error}</span>
+      {viewMode === 'advanced' ? (
+        <AdvancedAnalyticsDashboard embedded />
+      ) : loadingExams ? (
+        <div className="flex flex-col items-center justify-center min-h-[50vh] gap-3">
+          <div className="w-10 h-10 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
+          <p className="text-sm font-semibold text-outline">Loading examinations for analytics...</p>
         </div>
-      )}
-
-      {loadingAnalytics ? (
-        <div className="flex flex-col items-center justify-center min-h-[40vh] gap-3">
-          <div className="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
-          <p className="text-xs font-semibold text-outline">Compiling evaluation analytics...</p>
+      ) : exams.length === 0 ? (
+        <div className="bg-white dark:bg-surface-container rounded-2xl p-12 text-center border border-outline-variant/30 max-w-2xl mx-auto my-8 shadow-sm">
+          <span className="material-symbols-outlined text-6xl text-outline mb-4">analytics</span>
+          <h2 className="text-xl font-bold text-on-surface mb-2">No Examinations Available</h2>
+          <p className="text-sm text-outline mb-6">
+            There are currently no active or assigned examinations available to compile exam-level analytics.
+          </p>
         </div>
-      ) : analytics ? (
+      ) : (
         <>
+          {error && (
+            <div className="p-4 bg-error/10 border border-error/20 rounded-xl text-error text-xs flex items-center gap-3">
+              <span className="material-symbols-outlined text-sm">error</span>
+              <span>{error}</span>
+            </div>
+          )}
+
+          {loadingAnalytics ? (
+            <div className="flex flex-col items-center justify-center min-h-[40vh] gap-3">
+              <div className="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
+              <p className="text-xs font-semibold text-outline">Compiling evaluation analytics...</p>
+            </div>
+          ) : analytics ? (
+            <>
           {/* SECTION 1: Overview Cards */}
           <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-4">
             <div className="p-4 bg-white dark:bg-surface-container border border-outline-variant/30 rounded-2xl shadow-xs text-left">
@@ -829,6 +877,8 @@ export const AnalyticsDashboard: React.FC = () => {
           </div>
         </>
       ) : null}
+        </>
+      )}
 
       {/* MODAL: Faculty Review Comments / Override Details */}
       {showReviewDetailsModal && (

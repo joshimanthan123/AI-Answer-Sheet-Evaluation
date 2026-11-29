@@ -1,15 +1,21 @@
 import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { useNotifications } from '../../context/NotificationContext';
 import { authService } from '../../services/auth.service';
+import { facultyService } from '../../services/faculty.service';
+import { getErrorMessage } from '../../utils/fileDownload';
 import Input from '../../components/ui/Input';
 import Button from '../../components/ui/Button';
 
 export const FacultySettings: React.FC = () => {
-  const { user, updateProfile } = useAuth();
+  const { user, updateProfile, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const { addToast } = useNotifications();
+  const navigate = useNavigate();
+
+  const [profileRecord, setProfileRecord] = useState<any>(user);
 
   // Profile editing state
   const [isEditing, setIsEditing] = useState(false);
@@ -31,13 +37,32 @@ export const FacultySettings: React.FC = () => {
   const [showNewPass, setShowNewPass] = useState(false);
   const [showConfirmPass, setShowConfirmPass] = useState(false);
 
-  // Sync user state if updated in context
+  // Load fresh faculty profile from backend and sync with AuthContext
   useEffect(() => {
-    if (user) {
-      setName(user.name);
-      setEmail(user.email);
-    }
+    let mounted = true;
+    const loadProfile = async () => {
+      try {
+        const fresh = await facultyService.getProfile();
+        if (mounted && fresh) {
+          setProfileRecord(fresh);
+          setName(fresh.name || user?.name || '');
+          setEmail(fresh.email || user?.email || '');
+        }
+      } catch {
+        if (mounted && user) {
+          setProfileRecord(user);
+          setName(user.name);
+          setEmail(user.email);
+        }
+      }
+    };
+    loadProfile();
+    return () => {
+      mounted = false;
+    };
   }, [user]);
+
+  const activeUser = profileRecord || user;
 
   const handleProfileSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -54,10 +79,12 @@ export const FacultySettings: React.FC = () => {
     setProfileSaving(true);
     try {
       await updateProfile({ name: name.trim(), email: email.trim().toLowerCase() });
+      const refreshed = await facultyService.getProfile().catch(() => null);
+      if (refreshed) setProfileRecord(refreshed);
       addToast('Profile updated successfully.', 'success');
       setIsEditing(false);
     } catch (err: any) {
-      const msg = err?.message || 'Failed to update profile.';
+      const msg = getErrorMessage(err, 'Failed to update profile.');
       setProfileError(msg);
       addToast(msg, 'error');
     } finally {
@@ -85,18 +112,22 @@ export const FacultySettings: React.FC = () => {
     try {
       await authService.changePassword(currentPassword, newPassword, confirmPassword);
       addToast('Password changed successfully.', 'success');
-      // Reset fields
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
       setShowPasswordSection(false);
     } catch (err: any) {
-      const msg = err?.message || 'Failed to update password.';
+      const msg = getErrorMessage(err, 'Failed to update password.');
       setPasswordError(msg);
       addToast(msg, 'error');
     } finally {
       setPasswordSaving(false);
     }
+  };
+
+  const handleSignOut = async () => {
+    await logout();
+    navigate('/auth/login');
   };
 
   const formatDate = (dateString?: string) => {
@@ -121,24 +152,24 @@ export const FacultySettings: React.FC = () => {
         <div className="md:col-span-1 flex flex-col gap-6">
           <div className="glass-card p-6 rounded-2xl border-outline-variant/30 bg-white dark:bg-surface-container flex flex-col items-center text-center gap-4">
             <div className="w-24 h-24 rounded-full bg-primary/10 border-2 border-primary/20 flex items-center justify-center font-bold text-3xl text-primary select-none overflow-hidden mt-2">
-              {user?.avatar ? <img src={user.avatar} className="object-cover w-full h-full" alt="Avatar" /> : user?.name?.charAt(0)}
+              {activeUser?.avatar ? <img src={activeUser.avatar} className="object-cover w-full h-full" alt="Avatar" /> : activeUser?.name?.charAt(0)}
             </div>
             
             <div className="flex flex-col gap-1 w-full">
-              <h3 className="font-bold text-lg text-on-surface font-display truncate">{user?.name}</h3>
+              <h3 className="font-bold text-lg text-on-surface font-display truncate">{activeUser?.name}</h3>
               <span className="text-xs bg-primary/15 text-primary font-bold px-3 py-1 rounded-full uppercase self-center tracking-wider max-w-fit">
-                {user?.role || 'faculty'}
+                {activeUser?.role || 'faculty'}
               </span>
             </div>
 
             <div className="w-full border-t border-outline-variant/20 pt-4 mt-2 flex flex-col gap-3 text-left">
               <div>
                 <p className="text-[10px] text-outline font-bold uppercase tracking-wider">Lecturer ID</p>
-                <p className="text-xs font-bold text-on-surface mt-0.5">{user?.lecturerId || user?.employeeId || 'FAC-001'}</p>
+                <p className="text-xs font-bold text-on-surface mt-0.5">{activeUser?.lecturerId || activeUser?.employeeId || 'Not Assigned'}</p>
               </div>
               <div>
                 <p className="text-[10px] text-outline font-bold uppercase tracking-wider">Member Since</p>
-                <p className="text-xs font-bold text-on-surface mt-0.5">{formatDate(user?.createdAt)}</p>
+                <p className="text-xs font-bold text-on-surface mt-0.5">{formatDate(activeUser?.createdAt)}</p>
               </div>
             </div>
           </div>
@@ -154,11 +185,24 @@ export const FacultySettings: React.FC = () => {
               <button 
                 type="button"
                 onClick={toggleTheme}
-                className="px-3 py-1.5 bg-primary/10 text-primary border border-primary/20 rounded-xl text-xs font-black hover:bg-primary/20 transition-all"
+                className="px-3 py-1.5 bg-primary/10 text-primary border border-primary/20 rounded-xl text-xs font-black hover:bg-primary/20 transition-all cursor-pointer"
               >
                 {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
               </button>
             </div>
+          </div>
+
+          {/* Session Actions */}
+          <div className="glass-card p-5 rounded-2xl border-outline-variant/30 bg-white dark:bg-surface-container flex flex-col gap-3">
+            <span className="text-xs font-bold text-on-surface-variant uppercase tracking-wider">Session Control</span>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="w-full py-2.5 bg-error/10 text-error border border-error/20 rounded-xl text-xs font-bold hover:bg-error/20 transition-all flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-sm">logout</span>
+              <span>Sign Out of Portal</span>
+            </button>
           </div>
         </div>
 
@@ -190,20 +234,20 @@ export const FacultySettings: React.FC = () => {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-left">
                 <div>
                   <p className="text-[10px] text-outline font-bold uppercase tracking-wider">Full Name</p>
-                  <p className="text-sm font-semibold text-on-surface mt-1">{user?.name}</p>
+                  <p className="text-sm font-semibold text-on-surface mt-1">{activeUser?.name}</p>
                 </div>
                 <div>
                   <p className="text-[10px] text-outline font-bold uppercase tracking-wider">Email Address</p>
-                  <p className="text-sm font-semibold text-on-surface mt-1">{user?.email}</p>
+                  <p className="text-sm font-semibold text-on-surface mt-1">{activeUser?.email}</p>
                 </div>
                 <div>
                   <p className="text-[10px] text-outline font-bold uppercase tracking-wider">Institutional Role</p>
-                  <p className="text-sm font-semibold text-on-surface mt-1 capitalize">{user?.role}</p>
+                  <p className="text-sm font-semibold text-on-surface mt-1 capitalize">{activeUser?.role}</p>
                 </div>
                 <div>
                   <p className="text-[10px] text-outline font-bold uppercase tracking-wider">Lecturer ID Status</p>
                   <p className="text-sm font-semibold text-on-surface mt-1 text-green-600 dark:text-green-400 flex items-center gap-1">
-                    <span className="material-symbols-outlined text-sm">verified</span> Verified & Locked
+                    <span className="material-symbols-outlined text-sm">verified</span> Verified &amp; Locked
                   </p>
                 </div>
               </div>
@@ -228,7 +272,7 @@ export const FacultySettings: React.FC = () => {
 
                 <Input 
                   label="Lecturer ID (Read-only)" 
-                  value={user?.lecturerId || user?.employeeId || ''} 
+                  value={activeUser?.lecturerId || activeUser?.employeeId || 'Not Assigned'} 
                   disabled
                   helperText="Official identifier numbers cannot be updated by portal users."
                 />
@@ -238,8 +282,8 @@ export const FacultySettings: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setIsEditing(false);
-                      setName(user?.name || '');
-                      setEmail(user?.email || '');
+                      setName(activeUser?.name || '');
+                      setEmail(activeUser?.email || '');
                       setProfileError('');
                     }}
                     className="px-4 py-2 border border-outline-variant/30 text-on-surface rounded-xl text-xs font-semibold hover:bg-outline-variant/10 active:scale-95 transition-all cursor-pointer"

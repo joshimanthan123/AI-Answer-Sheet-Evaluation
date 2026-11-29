@@ -7,9 +7,22 @@ import { examService, Exam } from "../../services/exam.service";
 import { subjectService } from "../../services/subject.service";
 import { Subject } from "../../types";
 import { useNotifications } from "../../context/NotificationContext";
+import { getErrorMessage } from "../../utils/fileDownload";
+import { HistoricalReferencesPage } from "./HistoricalReferencesPage";
 
-export const ReferenceAnswersPage: React.FC = () => {
+interface ReferenceAnswersPageProps {
+  initialTab?: "uploaded" | "historical";
+}
+
+export const ReferenceAnswersPage: React.FC<ReferenceAnswersPageProps> = ({ initialTab = "uploaded" }) => {
   const { addToast } = useNotifications();
+  const [activeHubTab, setActiveHubTab] = useState<"uploaded" | "historical">(initialTab);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [deletingRef, setDeletingRef] = useState<boolean>(false);
+
+  useEffect(() => {
+    setActiveHubTab(initialTab);
+  }, [initialTab]);
 
   // Primary Data State
   const [references, setReferences] = useState<ReferenceAnswerItem[]>([]);
@@ -102,7 +115,7 @@ export const ReferenceAnswersPage: React.FC = () => {
         }
       }
     } catch (err: any) {
-      const msg = err.response?.data?.message || err.message || "Failed to fetch reference answers";
+      const msg = getErrorMessage(err, "Failed to fetch reference answers");
       setError(msg);
     } finally {
       setLoading(false);
@@ -177,7 +190,7 @@ export const ReferenceAnswersPage: React.FC = () => {
       setUploadFile(null);
       fetchReferences(uploadedExamId);
     } catch (err: any) {
-      const msg = err.response?.data?.message || err.message || "Failed to upload reference answer sheet";
+      const msg = getErrorMessage(err, "Failed to upload reference answer sheet");
       setUploadError(msg);
       addToast(msg, "error");
     } finally {
@@ -235,7 +248,7 @@ export const ReferenceAnswersPage: React.FC = () => {
         fetchReferences();
       }
     } catch (err: any) {
-      const msg = err.response?.data?.message || err.message || "Failed to update question data";
+      const msg = getErrorMessage(err, "Failed to update question data");
       addToast(msg, "error");
     } finally {
       setUpdatingQuestion(false);
@@ -255,7 +268,7 @@ export const ReferenceAnswersPage: React.FC = () => {
         fetchReferences();
       }
     } catch (err: any) {
-      const msg = err.response?.data?.message || err.message || "Failed to approve reference";
+      const msg = getErrorMessage(err, "Failed to approve reference");
       addToast(msg, "error");
     } finally {
       setActionLoading(false);
@@ -276,7 +289,7 @@ export const ReferenceAnswersPage: React.FC = () => {
         fetchReferences();
       }
     } catch (err: any) {
-      const msg = err.response?.data?.message || err.message || "Failed to reject reference";
+      const msg = getErrorMessage(err, "Failed to reject reference");
       addToast(msg, "error");
     } finally {
       setActionLoading(false);
@@ -295,26 +308,35 @@ export const ReferenceAnswersPage: React.FC = () => {
       }
       fetchReferences();
     } catch (err: any) {
-      const msg = err.response?.data?.message || err.message || "OCR processing failed";
+      const msg = getErrorMessage(err, "OCR processing failed");
       addToast(msg, "error");
     } finally {
       setActionLoading(false);
     }
   };
 
-  // Delete reference answer
-  const handleDeleteReference = async (refId: string) => {
-    if (!window.confirm("Are you sure you want to delete this reference answer sheet?")) return;
+  // Request Delete reference answer (opens in-app modal)
+  const handleDeleteReference = (refId: string) => {
+    setDeleteConfirmId(refId);
+  };
+
+  const confirmDeleteReference = async () => {
+    if (!deleteConfirmId) return;
     try {
-      await referenceAnswerService.deleteReference(refId);
+      setDeletingRef(true);
+      await referenceAnswerService.deleteReference(deleteConfirmId);
       addToast("Reference answer sheet deleted successfully.", "success");
-      if (activeReference && activeReference._id === refId) {
+      if (activeReference && activeReference._id === deleteConfirmId) {
         setDetailModalOpen(false);
         setActiveReference(null);
       }
+      setDeleteConfirmId(null);
       fetchReferences();
     } catch (err: any) {
-      addToast(err.response?.data?.message || "Failed to delete reference", "error");
+      addToast(getErrorMessage(err, "Failed to delete reference"), "error");
+      setDeleteConfirmId(null);
+    } finally {
+      setDeletingRef(false);
     }
   };
 
@@ -367,23 +389,60 @@ export const ReferenceAnswersPage: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            onClick={() => fetchReferences()}
-            className="px-3.5 py-2 bg-surface-container-high hover:bg-surface-container-highest text-on-surface font-bold text-xs rounded-xl border border-outline-variant/30 flex items-center gap-1.5 cursor-pointer active:scale-95 transition-all"
-          >
-            <span className="material-symbols-outlined text-sm">refresh</span>
-            <span>Refresh</span>
-          </button>
+          {activeHubTab === "uploaded" && (
+            <>
+              <button
+                onClick={() => fetchReferences()}
+                className="px-3.5 py-2 bg-surface-container-high hover:bg-surface-container-highest text-on-surface font-bold text-xs rounded-xl border border-outline-variant/30 flex items-center gap-1.5 cursor-pointer active:scale-95 transition-all"
+              >
+                <span className="material-symbols-outlined text-sm">refresh</span>
+                <span>Refresh</span>
+              </button>
 
-          <button
-            onClick={() => setUploadModalOpen(true)}
-            className="px-4 py-2 bg-primary hover:bg-primary/95 text-on-primary font-black text-xs rounded-xl shadow-md transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer uppercase tracking-wider"
-          >
-            <span className="material-symbols-outlined text-sm">cloud_upload</span>
-            <span>Upload Reference Sheet</span>
-          </button>
+              <button
+                onClick={() => setUploadModalOpen(true)}
+                className="px-4 py-2 bg-primary hover:bg-primary/95 text-on-primary font-black text-xs rounded-xl shadow-md transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer uppercase tracking-wider"
+              >
+                <span className="material-symbols-outlined text-sm">cloud_upload</span>
+                <span>Upload Reference Sheet</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
+
+      {/* Consolidated Reference Hub Tabs */}
+      <div className="flex items-center gap-2 border-b border-outline-variant/25 pb-1">
+        <button
+          type="button"
+          onClick={() => setActiveHubTab("uploaded")}
+          className={`px-4 py-2 rounded-t-xl text-xs font-bold flex items-center gap-1.5 border-b-2 transition-all cursor-pointer ${
+            activeHubTab === "uploaded"
+              ? "border-primary text-primary bg-primary/5"
+              : "border-transparent text-outline hover:text-on-surface"
+          }`}
+        >
+          <span className="material-symbols-outlined text-sm">upload_file</span>
+          Uploaded Reference Sheets
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveHubTab("historical")}
+          className={`px-4 py-2 rounded-t-xl text-xs font-bold flex items-center gap-1.5 border-b-2 transition-all cursor-pointer ${
+            activeHubTab === "historical"
+              ? "border-primary text-primary bg-primary/5"
+              : "border-transparent text-outline hover:text-on-surface"
+          }`}
+        >
+          <span className="material-symbols-outlined text-sm">bookmarks</span>
+          Historical Evaluation Snapshots
+        </button>
+      </div>
+
+      {activeHubTab === "historical" ? (
+        <HistoricalReferencesPage embedded />
+      ) : (
+        <>
 
       {/* Filter Row */}
       <div className="bg-white dark:bg-surface-container p-5 rounded-2xl border border-outline-variant/20 shadow-xs grid grid-cols-1 sm:grid-cols-2 md:grid-cols-6 gap-3 text-xs">
@@ -1313,6 +1372,39 @@ export const ReferenceAnswersPage: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteConfirmId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+          <div className="bg-white dark:bg-surface-container max-w-sm w-full rounded-2xl shadow-xl border border-outline-variant/30 p-6 text-center text-xs">
+            <span className="material-symbols-outlined text-4xl text-error mb-2">warning</span>
+            <h3 className="font-bold text-base text-on-surface mb-2">Delete Reference Sheet?</h3>
+            <p className="text-outline leading-relaxed mb-6">
+              Are you sure you want to permanently delete this reference answer sheet and its extracted question benchmarks?
+            </p>
+            <div className="flex justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmId(null)}
+                disabled={deletingRef}
+                className="px-4 py-2 bg-outline-variant/20 hover:bg-outline-variant/35 rounded-xl font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteReference}
+                disabled={deletingRef}
+                className="px-4 py-2 bg-error text-on-error rounded-xl font-bold cursor-pointer hover:opacity-90 disabled:opacity-60"
+              >
+                {deletingRef ? "Deleting..." : "Confirm Delete"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+        </>
       )}
     </div>
   );

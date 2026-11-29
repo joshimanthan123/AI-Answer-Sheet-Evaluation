@@ -1,8 +1,13 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { examService } from '../../services/exam.service';
 import answerSheetService from '../../services/answerSheet.service';
+import { facultyService } from '../../services/faculty.service';
+import { evaluationService } from '../../services/evaluation.service';
+import { useNotifications } from '../../context/NotificationContext';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import EmptyState from '../../components/ui/EmptyState';
+import { getErrorMessage } from '../../utils/fileDownload';
 
 const StrokeCanvasRenderer: React.FC<{ strokes: any[]; width?: number; height?: number }> = ({
   strokes,
@@ -50,8 +55,10 @@ const StrokeCanvasRenderer: React.FC<{ strokes: any[]; width?: number; height?: 
 
 
 interface ExamOption {
-  _id: string;
+  id?: string;
+  _id?: string;
   title: string;
+  examCode?: string;
   code?: string;
   totalMarks?: number;
 }
@@ -154,9 +161,19 @@ const PREDEFINED_REASONS = [
 ];
 
 export const AIEvaluationReviewDashboard: React.FC = () => {
+  const { addToast } = useNotifications();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialView = searchParams.get('view') === 'pending' ? 'pending' : 'exam';
+  const [viewMode, setViewMode] = useState<'exam' | 'pending'>(initialView);
+
   const [exams, setExams] = useState<ExamOption[]>([]);
   const [selectedExamId, setSelectedExamId] = useState<string>('');
   const [loadingExams, setLoadingExams] = useState<boolean>(true);
+
+  // Cross-Exam Pending Queue (Consolidated from Review Evaluations)
+  const [pendingQueue, setPendingQueue] = useState<any[]>([]);
+  const [loadingPendingQueue, setLoadingPendingQueue] = useState<boolean>(false);
+  const [reEvaluatingId, setReEvaluatingId] = useState<string | null>(null);
 
   // Dashboard Data
   const [stats, setStats] = useState({
@@ -200,17 +217,52 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
     onConfirm: () => void;
   } | null>(null);
 
+  useEffect(() => {
+    const paramView = searchParams.get('view') === 'pending' ? 'pending' : 'exam';
+    setViewMode(paramView);
+  }, [searchParams]);
+
+  const switchViewMode = (mode: 'exam' | 'pending') => {
+    setViewMode(mode);
+    if (mode === 'pending') {
+      setSearchParams({ view: 'pending' });
+    } else {
+      setSearchParams({});
+    }
+  };
+
+  const fetchPendingQueue = useCallback(async () => {
+    setLoadingPendingQueue(true);
+    try {
+      const res = await facultyService.getReviewQueue({
+        status: 'READY_FOR_FACULTY_REVIEW',
+        limit: 50,
+      });
+      setPendingQueue(Array.isArray(res?.items) ? res.items : []);
+    } catch (err: any) {
+      addToast(getErrorMessage(err, 'Failed to load pending review queue.'), 'error');
+    } finally {
+      setLoadingPendingQueue(false);
+    }
+  }, [addToast]);
+
   // Load Exams list on mount
   useEffect(() => {
     fetchExams();
   }, []);
 
+  useEffect(() => {
+    if (viewMode === 'pending') {
+      fetchPendingQueue();
+    }
+  }, [viewMode, fetchPendingQueue]);
+
   // Fetch Dashboard data when exam selection changes
   useEffect(() => {
-    if (selectedExamId) {
+    if (selectedExamId && viewMode === 'exam') {
       fetchDashboardData(selectedExamId);
     }
-  }, [selectedExamId]);
+  }, [selectedExamId, viewMode]);
 
   const fetchExams = async () => {
     setLoadingExams(true);
@@ -219,12 +271,30 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
       const list = res.data?.data || res.data || (Array.isArray(res) ? res : []);
       setExams(list);
       if (list.length > 0) {
-        setSelectedExamId(list[0]._id || list[0].id);
+        setSelectedExamId(list[0].id || list[0]._id);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to fetch exams:', err);
+      addToast(getErrorMessage(err, 'Failed to load exams list.'), 'error');
     } finally {
       setLoadingExams(false);
+    }
+  };
+
+  const handleReEvaluateSheet = async (sheetId: string) => {
+    try {
+      setReEvaluatingId(sheetId);
+      await evaluationService.reEvaluate(sheetId);
+      addToast('AI re-evaluation triggered successfully.', 'success');
+      if (viewMode === 'pending') {
+        await fetchPendingQueue();
+      } else if (selectedExamId) {
+        await fetchDashboardData(selectedExamId);
+      }
+    } catch (err: any) {
+      addToast(getErrorMessage(err, 'Failed to trigger AI re-evaluation.'), 'error');
+    } finally {
+      setReEvaluatingId(null);
     }
   };
 
@@ -319,7 +389,7 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
         fetchDashboardData(selectedExamId);
       }
     } catch (err: any) {
-      setActionError(err.response?.data?.message || err.message || 'Failed to accept AI marks.');
+      setActionError(getErrorMessage(err, 'Failed to accept AI marks.'));
     } finally {
       setActionLoading(false);
     }
@@ -360,7 +430,7 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
         fetchDashboardData(selectedExamId);
       }
     } catch (err: any) {
-      setActionError(err.response?.data?.message || err.message || 'Failed to save mark override.');
+      setActionError(getErrorMessage(err, 'Failed to save mark override.'));
     } finally {
       setActionLoading(false);
     }
@@ -384,7 +454,7 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
         fetchDashboardData(selectedExamId);
       }
     } catch (err: any) {
-      setActionError(err.response?.data?.message || err.message || 'Failed to finalize question.');
+      setActionError(getErrorMessage(err, 'Failed to finalize question.'));
     } finally {
       setActionLoading(false);
     }
@@ -423,7 +493,7 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
             fetchDashboardData(selectedExamId);
           }
         } catch (err: any) {
-          setActionError(err.response?.data?.message || err.message || 'Failed to finalize student evaluation.');
+          setActionError(getErrorMessage(err, 'Failed to finalize student evaluation.'));
         } finally {
           setActionLoading(false);
         }
@@ -482,28 +552,153 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
         <div>
           <h2 className="text-2xl font-black text-on-surface font-display">AI Evaluation Review</h2>
           <p className="text-sm text-on-surface-variant mt-1">
-            Review AI-generated evaluations, OCR answers, and concepts before final faculty approval.
+            Inspect AI-generated evaluations, compare OCR answers with reference rubrics, override marks, and finalize grades.
           </p>
         </div>
 
-        {/* Exam Selector Dropdown */}
-        <div className="flex items-center gap-3 bg-surface-container/60 p-2 rounded-2xl border border-outline-variant/40">
-          <span className="material-symbols-outlined text-outline text-lg ml-2">assignment</span>
-          <label className="text-xs font-bold text-on-surface-variant whitespace-nowrap">Select Exam:</label>
-          <select
-            value={selectedExamId}
-            onChange={(e) => setSelectedExamId(e.target.value)}
-            className="bg-white dark:bg-surface-container-high border border-outline-variant/60 rounded-xl px-3 py-1.5 text-xs font-bold text-on-surface focus:outline-none focus:border-primary shadow-sm"
-          >
-            {exams.map((ex) => (
-              <option key={ex._id} value={ex._id}>
-                {ex.title} ({ex.code || 'EXAM'})
-              </option>
-            ))}
-          </select>
+        {/* Mode Switcher + Exam Selector */}
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex bg-surface-container p-1 rounded-xl border border-outline-variant/40">
+            <button
+              onClick={() => switchViewMode('exam')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                viewMode === 'exam'
+                  ? 'bg-primary text-on-primary shadow-sm'
+                  : 'text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              Exam Evaluation Matrix
+            </button>
+            <button
+              onClick={() => switchViewMode('pending')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                viewMode === 'pending'
+                  ? 'bg-primary text-on-primary shadow-sm'
+                  : 'text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              Pending Review Queue
+            </button>
+          </div>
+
+          {viewMode === 'exam' && (
+            <div className="flex items-center gap-2 bg-surface-container/60 p-1.5 px-3 rounded-2xl border border-outline-variant/40">
+              <span className="material-symbols-outlined text-outline text-lg">assignment</span>
+              <select
+                value={selectedExamId}
+                onChange={(e) => setSelectedExamId(e.target.value)}
+                className="bg-white dark:bg-surface-container-high border border-outline-variant/60 rounded-xl px-3 py-1.5 text-xs font-bold text-on-surface focus:outline-none focus:border-primary shadow-sm"
+              >
+                {exams.length === 0 && <option value="">No Exams Available</option>}
+                {exams.map((ex) => {
+                  const exId = ex.id || ex._id || '';
+                  return (
+                    <option key={exId} value={exId}>
+                      {ex.title} ({ex.examCode || ex.code || 'EXAM'})
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          )}
         </div>
       </div>
 
+      {viewMode === 'pending' ? (
+        <div className="glass-card rounded-2xl border border-outline-variant/30 overflow-hidden shadow-sm bg-white dark:bg-surface-container">
+          <div className="px-6 py-4 border-b border-outline-variant/20 bg-surface-container-low flex items-center justify-between">
+            <div>
+              <h3 className="font-bold text-sm text-on-surface">Cross-Exam Pending Faculty Review Queue</h3>
+              <p className="text-[11px] text-outline mt-0.5">
+                All evaluated student answer sheets awaiting faculty inspection, mark override, or finalization.
+              </p>
+            </div>
+            <button
+              onClick={fetchPendingQueue}
+              disabled={loadingPendingQueue}
+              className="px-3 py-1.5 rounded-xl bg-surface-container border border-outline-variant/40 text-xs font-bold text-on-surface hover:border-primary cursor-pointer flex items-center gap-1"
+            >
+              <span className={`material-symbols-outlined text-sm ${loadingPendingQueue ? 'animate-spin' : ''}`}>refresh</span>
+              Refresh
+            </button>
+          </div>
+
+          {loadingPendingQueue ? (
+            <LoadingSpinner size="lg" className="py-16" />
+          ) : pendingQueue.length === 0 ? (
+            <EmptyState
+              title="No pending reviews across your exams"
+              description="All evaluated student submissions have been reviewed or finalized."
+            />
+          ) : (
+            <div className="overflow-x-auto custom-scrollbar">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-surface-container text-on-surface-variant font-semibold text-[11px] uppercase tracking-wider border-b border-outline-variant/20">
+                    <th className="px-6 py-3.5">Student</th>
+                    <th className="px-6 py-3.5">Exam & Subject</th>
+                    <th className="px-6 py-3.5">AI Score</th>
+                    <th className="px-6 py-3.5">Status</th>
+                    <th className="px-6 py-3.5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-outline-variant/10 text-on-surface-variant">
+                  {pendingQueue.map((item: any) => {
+                    const sheetId = item.answerSheetId || item._id;
+                    return (
+                      <tr key={sheetId} className="hover:bg-primary/5 transition-colors">
+                        <td className="px-6 py-4">
+                          <span className="font-bold text-on-surface block text-sm">{item.student?.name || 'Student'}</span>
+                          <span className="text-[10px] text-outline">{item.student?.email || item.uploadedFileName || item.submissionType}</span>
+                        </td>
+                        <td className="px-6 py-4">
+                          <span className="font-semibold text-on-surface block">{item.exam?.title || 'Exam'}</span>
+                          <span className="text-[10px] text-outline">{item.subject?.code || item.subject?.name || ''}</span>
+                        </td>
+                        <td className="px-6 py-4 font-extrabold text-on-surface">
+                          {item.totalAwardedMarks !== undefined ? `${item.totalAwardedMarks} / ${item.totalMaximumMarks || 100}` : 'Pending'}
+                          {typeof item.percentage === 'number' && (
+                            <span className="block text-[10px] font-semibold text-outline">({item.percentage.toFixed(1)}%)</span>
+                          )}
+                        </td>
+                        <td className="px-6 py-4">
+                          <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 uppercase">
+                            {(item.reviewStatus || 'READY_FOR_FACULTY_REVIEW').replace(/_/g, ' ')}
+                          </span>
+                        </td>
+                        <td className="px-6 py-4 text-right">
+                          <div className="flex items-center justify-end gap-2">
+                            <Link
+                              to={`/faculty/answer-sheets/${sheetId}`}
+                              className="px-2.5 py-1.5 bg-surface-container border border-outline-variant/40 text-on-surface rounded-xl font-bold text-[11px] hover:border-primary"
+                            >
+                              Inspect Scan
+                            </Link>
+                            <Link
+                              to={`/faculty/pending/${sheetId}`}
+                              className="px-3 py-1.5 bg-primary text-on-primary rounded-xl font-bold text-[11px] hover:opacity-95"
+                            >
+                              Grade & Review
+                            </Link>
+                            <button
+                              onClick={() => handleReEvaluateSheet(sheetId)}
+                              disabled={reEvaluatingId === sheetId}
+                              className="px-2.5 py-1.5 bg-secondary/10 text-secondary border border-secondary/20 rounded-xl font-bold text-[11px] hover:bg-secondary/20 cursor-pointer disabled:opacity-50"
+                            >
+                              {reEvaluatingId === sheetId ? 'Queuing...' : 'Re-evaluate'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
       {/* Database Statistics Bar */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
         <div className="glass-card p-4 rounded-2xl border border-outline-variant/30 bg-white dark:bg-surface-container flex flex-col justify-between shadow-sm">
@@ -662,13 +857,37 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
                       </td>
 
                       <td className="px-6 py-4 text-right">
-                        <button
-                          onClick={() => handleOpenDetail(s)}
-                          className="px-4 py-2 bg-primary text-on-primary rounded-xl font-bold text-xs shadow-sm hover:bg-primary/95 transition-all text-center inline-flex items-center gap-1.5 active:scale-95"
-                        >
-                          <span className="material-symbols-outlined text-sm">visibility</span>
-                          View Evaluation
-                        </button>
+                        <div className="flex items-center justify-end gap-1.5">
+                          <Link
+                            to={`/faculty/answer-sheets/${s.answerSheetId}`}
+                            className="px-2.5 py-2 bg-surface-container border border-outline-variant/40 text-on-surface rounded-xl font-bold text-[11px] hover:border-primary transition-all"
+                            title="Inspect scanned sheet & extracted OCR text"
+                          >
+                            Scan
+                          </Link>
+                          <Link
+                            to={`/faculty/pending/${s.answerSheetId}`}
+                            className="px-2.5 py-2 bg-secondary/10 border border-secondary/20 text-secondary rounded-xl font-bold text-[11px] hover:bg-secondary/20 transition-all"
+                            title="Open split-screen manual grading workspace"
+                          >
+                            Workspace
+                          </Link>
+                          <button
+                            onClick={() => handleReEvaluateSheet(s.answerSheetId)}
+                            disabled={reEvaluatingId === s.answerSheetId}
+                            className="px-2.5 py-2 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl font-bold text-[11px] hover:bg-amber-100 transition-all cursor-pointer disabled:opacity-50"
+                            title="Re-run AI evaluation for this submission"
+                          >
+                            {reEvaluatingId === s.answerSheetId ? '...' : 'Re-eval'}
+                          </button>
+                          <button
+                            onClick={() => handleOpenDetail(s)}
+                            className="px-3.5 py-2 bg-primary text-on-primary rounded-xl font-bold text-xs shadow-sm hover:bg-primary/95 transition-all text-center inline-flex items-center gap-1.5 active:scale-95 cursor-pointer"
+                          >
+                            <span className="material-symbols-outlined text-sm">visibility</span>
+                            Inspect AI
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -677,6 +896,8 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
             </table>
           </div>
         </div>
+      )}
+        </>
       )}
 
       {/* Student Evaluation Detail View Modal */}

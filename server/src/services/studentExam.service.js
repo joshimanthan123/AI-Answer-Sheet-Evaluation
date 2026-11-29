@@ -9,6 +9,7 @@ import Evaluation from "../models/Evaluation.js";
 import ApiError from "../utils/ApiError.js";
 import { STATUS_CODES } from "../constants/statusCodes.js";
 import evaluationPipelineService from "./ai/evaluationPipeline.service.js";
+import { recognizeStrokesViaCli } from "./answerSheet.service.js";
 import logger from "../utils/logger.js";
 
 // Helper to determine if a submission status is finalized/locked
@@ -225,8 +226,8 @@ export const getStudentExams = async (studentId, query = {}) => {
   // Map each exam
   const mappedExams = [];
   for (const exam of candidateExams) {
-    const submission = studentSubmissions.find(s => s.exam.toString() === exam._id.toString());
-    const evaluation = submission ? evaluations.find(ev => ev.answerSheet.toString() === submission._id.toString()) : null;
+    const submission = studentSubmissions.find(s => s.exam && s.exam.toString() === exam._id.toString());
+    const evaluation = submission ? evaluations.find(ev => ev.answerSheet && ev.answerSheet.toString() === submission._id.toString()) : null;
 
     const { status: resolvedStatus, canEnter, reason, startTime, endTime } = getExamStatusAndEligibility(exam, submission, evaluation, now);
 
@@ -242,6 +243,7 @@ export const getStudentExams = async (studentId, query = {}) => {
 
     mappedExams.push({
       id: exam._id,
+      submissionId: submission ? submission._id : null,
       title: exam.title,
       subject: exam.subject ? exam.subject.name : "",
       subjectCode: exam.subject ? exam.subject.code : "",
@@ -591,7 +593,7 @@ export const startStudentExam = async (studentId, examId) => {
 
 // Autosave answers to the database
 export const autosaveStudentExamAnswer = async (studentId, examId, payload) => {
-  const { questionId, handwrittenData, recognizedText } = payload;
+  const { questionId, handwrittenData, recognizedText, originalImageReference, sourceImageReference } = payload;
   if (!questionId) {
     throw new ApiError(STATUS_CODES.BAD_REQUEST, "questionId is required");
   }
@@ -640,27 +642,36 @@ export const autosaveStudentExamAnswer = async (studentId, examId, payload) => {
     throw new ApiError(STATUS_CODES.FORBIDDEN, "Exam is closed or already submitted");
   }
 
-  // Avoid overriding entire answers array. Implement atomic Upsert on Mongoose AnswerSheet.
-  // We locate index in answers array
+  const normalizedHandwritten = typeof handwrittenData === "string" ? handwrittenData : JSON.stringify(handwrittenData);
+  const imgRef = originalImageReference || sourceImageReference || "";
+
+  // Locate index in answers array
   const existingAnswerIndex = submission.answers.findIndex(
     ans => ans.questionId.toString() === questionId.toString()
   );
 
   if (existingAnswerIndex !== -1) {
-    // If it exists, update the specific fields
-    submission.answers[existingAnswerIndex].handwrittenData = typeof handwrittenData === "string" ? handwrittenData : JSON.stringify(handwrittenData);
+    submission.answers[existingAnswerIndex].handwrittenData = normalizedHandwritten;
     if (recognizedText) {
       submission.answers[existingAnswerIndex].recognizedText = recognizedText;
     }
+    if (imgRef) {
+      submission.answers[existingAnswerIndex].sourceImageReference = imgRef;
+    }
     submission.answers[existingAnswerIndex].submissionTime = new Date();
   } else {
-    // If it does not exist, push a new item to the array
     submission.answers.push({
-      questionId: new mongoose.Types.ObjectId(questionId),
-      handwrittenData: typeof handwrittenData === "string" ? handwrittenData : JSON.stringify(handwrittenData),
+      questionId: mongoose.Types.ObjectId.isValid(questionId) ? new mongoose.Types.ObjectId(questionId) : questionId,
+      handwrittenData: normalizedHandwritten,
       recognizedText: recognizedText || "",
+      sourceImageReference: imgRef,
       submissionTime: new Date(),
     });
+  }
+
+  if (imgRef && !submission.originalImageReference) {
+    submission.originalImageReference = imgRef;
+    submission.documentReference = imgRef;
   }
 
   submission.lastSavedAt = new Date();
@@ -675,7 +686,7 @@ export const autosaveStudentExamAnswer = async (studentId, examId, payload) => {
 };
 
 // Finalize, lock and submit an exam for AI processing
-export const submitStudentExam = async (studentId, examId) => {
+export const submitStudentExam = async (studentId, examId, submitPayload = {}) => {
   const student = await User.findById(studentId).lean();
   if (!student) {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Student not found");
@@ -697,7 +708,7 @@ export const submitStudentExam = async (studentId, examId) => {
   }
 
   // 2. Retrieve existing submission
-  const submission = await AnswerSheet.findOne({
+  let submission = await AnswerSheet.findOne({
     student: studentId,
     exam: examId,
     isDeleted: false,
@@ -731,6 +742,47 @@ export const submitStudentExam = async (studentId, examId) => {
     throw new ApiError(STATUS_CODES.FORBIDDEN, "This exam has not started yet");
   }
 
+  // Merge any final answers sent directly in the submit request payload
+  if (submitPayload && Array.isArray(submitPayload.answers) && submitPayload.answers.length > 0) {
+    for (const incomingAns of submitPayload.answers) {
+      if (!incomingAns || !incomingAns.questionId) continue;
+      const normalizedHandwritten =
+        typeof incomingAns.handwrittenData === "string"
+          ? incomingAns.handwrittenData
+          : JSON.stringify(incomingAns.handwrittenData || {});
+      const imgRef = incomingAns.originalImageReference || incomingAns.sourceImageReference || "";
+      const existingIdx = submission.answers.findIndex(
+        (a) => a.questionId.toString() === incomingAns.questionId.toString()
+      );
+      if (existingIdx !== -1) {
+        if (incomingAns.handwrittenData) {
+          submission.answers[existingIdx].handwrittenData = normalizedHandwritten;
+        }
+        if (imgRef) {
+          submission.answers[existingIdx].sourceImageReference = imgRef;
+        }
+        submission.answers[existingIdx].submissionTime = new Date();
+      } else {
+        submission.answers.push({
+          questionId: mongoose.Types.ObjectId.isValid(incomingAns.questionId)
+            ? new mongoose.Types.ObjectId(incomingAns.questionId)
+            : incomingAns.questionId,
+          handwrittenData: normalizedHandwritten,
+          recognizedText: incomingAns.recognizedText || "",
+          sourceImageReference: imgRef,
+          submissionTime: new Date(),
+        });
+      }
+      if (imgRef && !submission.originalImageReference) {
+        submission.originalImageReference = imgRef;
+        submission.documentReference = imgRef;
+      }
+    }
+    await submission.save();
+  }
+
+  const defaultProvider = (process.env.HWR_PROVIDER || "textract").toLowerCase();
+
   // 5. Perform atomic finalization
   const finalizedSheet = await AnswerSheet.findOneAndUpdate(
     {
@@ -744,7 +796,9 @@ export const submitStudentExam = async (studentId, examId) => {
         submissionStatus: "Submitted",
         submittedAt: new Date(),
         processingStatus: "processing",
-        ocrStatus: "processing"
+        ocrStatus: "processing",
+        ocrProvider: defaultProvider,
+        uploadedFileName: submission.uploadedFileName || `Digital_Exam_${exam.title || examId}.json`,
       }
     },
     { new: true }
@@ -781,15 +835,26 @@ export const submitStudentExam = async (studentId, examId) => {
     { $set: { isDeleted: true } }
   ).catch((cleanErr) => logger.warn(`Failed cleaning duplicate drafts: ${cleanErr.message}`));
 
-  // 6. Trigger pipeline queue in background asynchronously (do not await)
-  processDigitalExamHWRBackground(finalizedSheet._id, studentId, studentId).catch((err) => {
+  // 6. Trigger HWR pipeline and wait up to 2.5s so immediate redirect to Submission History sees digitized text
+  const hwrPromise = processDigitalExamHWRBackground(finalizedSheet._id, studentId, studentId).catch((err) => {
     logger.error(`Failed to trigger background HWR for AnswerSheet ${finalizedSheet._id}: ${err.message}`);
   });
 
+  await Promise.race([
+    hwrPromise,
+    new Promise((resolve) => setTimeout(resolve, 2500)),
+  ]);
+
+  const latestSheet = await AnswerSheet.findById(finalizedSheet._id).lean();
+  const sheetToReturn = latestSheet || finalizedSheet;
+
   return {
-    submissionId: finalizedSheet._id,
-    submissionStatus: finalizedSheet.submissionStatus,
-    submittedAt: finalizedSheet.submittedAt,
+    submissionId: sheetToReturn._id,
+    submissionStatus: sheetToReturn.submissionStatus,
+    ocrStatus: sheetToReturn.ocrStatus,
+    ocrProvider: sheetToReturn.ocrProvider || defaultProvider,
+    digitizedText: sheetToReturn.digitizedText || sheetToReturn.extractedText || "",
+    submittedAt: sheetToReturn.submittedAt,
     alreadySubmitted: false
   };
 };
@@ -809,8 +874,11 @@ export const processDigitalExamHWRBackground = async (sheetId, studentId, userId
 
     const ocrBaseUrl = process.env.OCR_SERVICE_URL || "http://127.0.0.1:8000";
     const uvicornUrl = `${ocrBaseUrl}/api/v1/ocr/recognize-strokes`;
+    const defaultProvider = (process.env.HWR_PROVIDER || "textract").toLowerCase();
     const updatedAnswers = [];
     const rawTextParts = [];
+    const rawOriginalParts = [];
+    let resolvedSheetProvider = defaultProvider;
 
     for (const ansItem of answerSheet.answers) {
       if (!ansItem.handwrittenData) {
@@ -818,9 +886,12 @@ export const processDigitalExamHWRBackground = async (sheetId, studentId, userId
           questionId: ansItem.questionId,
           handwrittenData: "",
           recognizedText: "",
+          originalOcrText: "",
+          suggestedCorrectedText: "",
           hwrStatus: "Completed",
           confidence: 1.0,
           confidenceLevel: "HIGH",
+          provider: defaultProvider,
           submissionTime: ansItem.submissionTime || new Date(),
         });
         continue;
@@ -828,7 +899,9 @@ export const processDigitalExamHWRBackground = async (sheetId, studentId, userId
 
       let parsedHandwritten;
       try {
-        parsedHandwritten = JSON.parse(ansItem.handwrittenData);
+        parsedHandwritten = typeof ansItem.handwrittenData === "string"
+          ? JSON.parse(ansItem.handwrittenData)
+          : ansItem.handwrittenData;
       } catch (e) {
         parsedHandwritten = null;
       }
@@ -836,40 +909,107 @@ export const processDigitalExamHWRBackground = async (sheetId, studentId, userId
       const matchedQ = exam.questions.find(q => q._id.toString() === ansItem.questionId.toString());
       const qNum = matchedQ ? matchedQ.questionNumber : 1;
 
-      if (!parsedHandwritten || !parsedHandwritten.strokes || !Array.isArray(parsedHandwritten.strokes)) {
+      const parsedPages = Array.isArray(parsedHandwritten?.pages)
+        ? parsedHandwritten.pages
+        : null;
+      const rawStrokes = Array.isArray(parsedHandwritten?.strokes)
+        ? parsedHandwritten.strokes
+        : parsedPages
+        ? parsedPages.flatMap((pg) => (Array.isArray(pg.strokes) ? pg.strokes : []))
+        : [];
+      const hasAnyPageImages = Boolean(
+        parsedHandwritten?.imageDataUrl ||
+          ansItem.sourceImageReference ||
+          (parsedPages && parsedPages.some((pg) => pg?.imageDataUrl))
+      );
+
+      if (!parsedHandwritten || (rawStrokes.length === 0 && !hasAnyPageImages)) {
+        const directTypedText = (
+          ansItem.recognizedText ||
+          (parsedHandwritten && (parsedHandwritten.typedText || parsedHandwritten.text || parsedHandwritten.answerText)) ||
+          (typeof ansItem.handwrittenData === "string" && !ansItem.handwrittenData.trim().startsWith("{") && !ansItem.handwrittenData.trim().startsWith("[")
+            ? ansItem.handwrittenData
+            : "") ||
+          ""
+        ).trim();
+
         updatedAnswers.push({
           questionId: ansItem.questionId,
-          handwrittenData: ansItem.handwrittenData,
-          recognizedText: ansItem.recognizedText || "",
+          handwrittenData: typeof ansItem.handwrittenData === "string" ? ansItem.handwrittenData : JSON.stringify(ansItem.handwrittenData || {}),
+          recognizedText: directTypedText,
+          originalOcrText: ansItem.originalOcrText || directTypedText,
+          suggestedCorrectedText: ansItem.suggestedCorrectedText || directTypedText,
           hwrStatus: "Completed",
           confidence: 1.0,
           confidenceLevel: "HIGH",
+          ocrQualityStatus: "HIGH",
+          ocrReviewStatus: "AUTO_VERIFIED",
+          needsReview: false,
+          provider: "digital_typed",
+          pageNumber: qNum,
           submissionTime: ansItem.submissionTime || new Date(),
         });
+
+        if (directTypedText) {
+          rawTextParts.push(`Q${qNum}: ${directTypedText}`);
+          rawOriginalParts.push(`Q${qNum}: ${directTypedText}`);
+        }
         continue;
       }
 
-      // Format payload for FastAPI recognize-strokes endpoint
-      const payload = {
-        strokes: parsedHandwritten.strokes.map(st => ({
-          points: (st.points || []).map(p => ({ x: p.x, y: p.y })),
+      const normalizeStrokeList = (list) =>
+        (Array.isArray(list) ? list : []).map((st, sIdx) => ({
+          points: (st.points || []).map((p) => ({
+            x: p.x,
+            y: p.y,
+            pressure: p.pressure ?? 0.5,
+            time: p.time ?? p.t ?? null,
+          })),
           color: st.color || "#0000FF",
-          width: st.width || 3
-        })),
-        width: 800,
-        height: 600,
-        page_num: qNum
+          width: st.width || 3,
+          order: st.order ?? sIdx,
+          isEraser: Boolean(st.isEraser || st.color === "#fcfeff" || st.color === "#ffffff"),
+        }));
+
+      const normalizedPagesPayload = parsedPages
+        ? parsedPages.map((pg, pIdx) => ({
+            pageNumber: Number(pg.pageNumber) || pIdx + 1,
+            strokes: normalizeStrokeList(pg.strokes),
+            imageDataUrl: pg.imageDataUrl || undefined,
+          }))
+        : undefined;
+
+      const payload = {
+        strokes: normalizeStrokeList(rawStrokes),
+        pages: normalizedPagesPayload,
+        imageDataUrl: parsedHandwritten.imageDataUrl || ansItem.sourceImageReference || undefined,
+        canvasWidth: parsedHandwritten.canvasWidth || parsedHandwritten.width || 800,
+        canvasHeight: parsedHandwritten.canvasHeight || parsedHandwritten.height || 600,
+        page_num: qNum,
+        question_id: String(ansItem.questionId),
+        question_text: matchedQ ? matchedQ.questionText : "",
+        provider: defaultProvider,
       };
 
       let recognizedText = "";
-      let confidence = 1.0;
-      let ocrQualityStatus = "HIGH";
+      let originalOcrText = "";
+      let suggestedCorrectedText = "";
+      let confidence = 0.0;
+      let ocrQualityStatus = "LOW";
       let needsReview = false;
-      let provider = "paddle";
+      let provider = defaultProvider;
       let qualityReasons = [];
+      let wordConfidence = [];
+      let boundingBoxes = [];
+      let sourceImageReference = ansItem.sourceImageReference || parsedHandwritten.imageDataUrl || (parsedPages?.[0]?.imageDataUrl || "");
+      let generatedOcrImageReference = "";
+      let ocrReviewStatus = "PENDING_REVIEW";
+      let hwrStatus = "Completed";
+      let ocrErrorForAnswer = null;
+      let recognizedPages = [];
 
       try {
-        logger.info(`Sending ${payload.strokes.length} strokes of question ${ansItem.questionId} (Q${qNum}) to FastAPI for OCR...`);
+        logger.info(`Sending ${payload.strokes.length} strokes (${normalizedPagesPayload ? normalizedPagesPayload.length : 1} page(s)) of question ${ansItem.questionId} (Q${qNum}) to FastAPI for OCR...`);
 
         const response = await fetch(uvicornUrl, {
           method: "POST",
@@ -885,29 +1025,61 @@ export const processDigitalExamHWRBackground = async (sheetId, studentId, userId
         }
 
         const result = await response.json();
-        console.log("OCR response:", result.data);
         if (!result.success || !result.data) {
-          throw new Error(result.message || "Failed to process strokes in python service");
+          throw new Error(result.message || result.error || "Failed to process strokes in python service");
         }
 
         const hwrResult = result.data;
         recognizedText = (hwrResult.text || "").trim();
-        console.log("Extracted OCR text:", recognizedText);
-        confidence = hwrResult.confidence ?? 1.0;
+        originalOcrText = (hwrResult.original_ocr_text || hwrResult.raw_text || recognizedText).trim();
+        suggestedCorrectedText = (hwrResult.suggested_corrected_text || hwrResult.processed_text || recognizedText).trim();
+        confidence = hwrResult.confidence ?? 0.9;
         ocrQualityStatus = hwrResult.ocrQualityStatus || "HIGH";
         needsReview = hwrResult.needsReview ?? false;
-        provider = hwrResult.provider || "paddle";
-        qualityReasons = hwrResult.qualityReasons || [];
+        provider = hwrResult.provider || defaultProvider;
+        qualityReasons = hwrResult.qualityReasons || (hwrResult.qualityReason ? [hwrResult.qualityReason] : []);
+        wordConfidence = Array.isArray(hwrResult.word_confidence) ? hwrResult.word_confidence : [];
+        boundingBoxes = Array.isArray(hwrResult.bounding_boxes) ? hwrResult.bounding_boxes : [];
+        sourceImageReference = hwrResult.source_image_reference || sourceImageReference;
+        generatedOcrImageReference = hwrResult.generated_ocr_image_reference || "";
+        ocrReviewStatus = hwrResult.review_status || (needsReview ? "NEEDS_MANUAL_REVIEW" : (confidence >= 0.85 ? "AUTO_VERIFIED" : "PENDING_REVIEW"));
+        if (Array.isArray(hwrResult.pages)) recognizedPages = hwrResult.pages;
       } catch (ocrErr) {
-        logger.warn(`FastAPI stroke recognition bypassed/failed for Q${qNum}: ${ocrErr.message}`);
-        const fallbackCandidate = ansItem.recognizedText || ansItem.text || "";
-        if (fallbackCandidate.startsWith("Transcribed canvas response") || fallbackCandidate.startsWith("Digitized canvas answer")) {
-          recognizedText = "";
+        logger.warn(`FastAPI stroke recognition unavailable for Q${qNum} (${ocrErr.message}). Running local Python stroke OCR CLI...`);
+        const cliResult = await recognizeStrokesViaCli(payload);
+        if (cliResult && cliResult.success && cliResult.data) {
+          const hwrResult = cliResult.data;
+          recognizedText = (hwrResult.text || "").trim();
+          originalOcrText = (hwrResult.original_ocr_text || hwrResult.raw_text || recognizedText).trim();
+          suggestedCorrectedText = (hwrResult.suggested_corrected_text || hwrResult.processed_text || recognizedText).trim();
+          confidence = hwrResult.confidence ?? 0.9;
+          ocrQualityStatus = hwrResult.ocrQualityStatus || "HIGH";
+          needsReview = hwrResult.needsReview ?? false;
+          provider = hwrResult.provider || defaultProvider;
+          qualityReasons = hwrResult.qualityReasons || [];
+          wordConfidence = Array.isArray(hwrResult.word_confidence) ? hwrResult.word_confidence : [];
+          boundingBoxes = Array.isArray(hwrResult.bounding_boxes) ? hwrResult.bounding_boxes : [];
+          sourceImageReference = hwrResult.source_image_reference || sourceImageReference;
+          generatedOcrImageReference = hwrResult.generated_ocr_image_reference || sourceImageReference;
+          ocrReviewStatus = hwrResult.review_status || (confidence >= 0.85 ? "AUTO_VERIFIED" : "PENDING_REVIEW");
+          if (Array.isArray(hwrResult.pages)) recognizedPages = hwrResult.pages;
         } else {
-          recognizedText = fallbackCandidate;
+          ocrErrorForAnswer = cliResult?.error || ocrErr.message || "OCR recognition failed for digital handwriting.";
+          sourceImageReference = cliResult?.source_image_reference || sourceImageReference;
+          generatedOcrImageReference = cliResult?.generated_ocr_image_reference || sourceImageReference;
+          recognizedText = "";
+          originalOcrText = "";
+          suggestedCorrectedText = "";
+          confidence = 0;
+          provider = defaultProvider;
+          ocrReviewStatus = "NEEDS_MANUAL_REVIEW";
+          needsReview = true;
+          hwrStatus = "Failed";
+          qualityReasons = [ocrErrorForAnswer];
         }
-        provider = "fallback";
       }
+
+      resolvedSheetProvider = provider || defaultProvider;
 
       let confidenceLevel = "HIGH";
       if (confidence < 0.6 || needsReview || ocrQualityStatus === "NEEDS_REVIEW") {
@@ -918,33 +1090,115 @@ export const processDigitalExamHWRBackground = async (sheetId, studentId, userId
 
       updatedAnswers.push({
         questionId: ansItem.questionId,
-        handwrittenData: ansItem.handwrittenData,
+        handwrittenData: typeof ansItem.handwrittenData === "string" ? ansItem.handwrittenData : JSON.stringify(ansItem.handwrittenData),
         recognizedText,
-        hwrStatus: recognizedText ? "Completed" : (provider === "fallback" ? "Failed" : "Completed"),
+        originalOcrText,
+        suggestedCorrectedText,
+        wordConfidence,
+        boundingBoxes,
+        pageNumber: qNum,
+        sourceImageReference,
+        generatedOcrImageReference,
+        ocrReviewStatus,
+        hwrStatus: ocrErrorForAnswer ? "Failed" : hwrStatus,
         confidence,
         confidenceLevel,
         ocrQualityStatus,
         needsReview,
         provider,
         qualityReasons,
+        recognizedPages,
+        ocrError: ocrErrorForAnswer,
         submissionTime: ansItem.submissionTime || new Date(),
       });
 
-      rawTextParts.push(`Q${qNum}: ${recognizedText}`);
+      if (recognizedText) {
+        rawTextParts.push(`Q${qNum}: ${recognizedText}`);
+        rawOriginalParts.push(`Q${qNum}: ${originalOcrText || recognizedText}`);
+      }
     }
 
+    const failedAnswers = updatedAnswers.filter((a) => a.hwrStatus === "Failed" && a.ocrError);
+    const anySucceeded = updatedAnswers.some((a) => a.hwrStatus === "Completed" && (a.recognizedText || "").trim().length > 0);
+    if (failedAnswers.length > 0 && !anySucceeded) {
+      const combinedErr = failedAnswers.map((a) => a.ocrError).filter(Boolean)[0] || "Digital Pad handwriting OCR failed.";
+      answerSheet.answers = updatedAnswers;
+      answerSheet.processingStatus = "failed";
+      answerSheet.ocrStatus = "failed";
+      answerSheet.segmentationStatus = "failed";
+      answerSheet.submissionStatus = "Failed";
+      answerSheet.uploadStatus = "Failed";
+      answerSheet.errorMessage = combinedErr;
+      answerSheet.updatedBy = userId;
+      await answerSheet.save();
+      logger.error(`Background HWR failed for digital AnswerSheet ${sheetId}: ${combinedErr}`);
+      return;
+    }
+
+    const sheetPages = [];
+    let globalPageCursor = 1;
     const digitalAnswers = updatedAnswers.map((ans, idx) => {
       const matchedQ = exam.questions ? exam.questions.find(q => q._id.toString() === ans.questionId.toString()) : null;
       const qNum = matchedQ ? matchedQ.questionNumber : (idx + 1);
       const qText = matchedQ ? matchedQ.questionText : "";
       const maxMarks = matchedQ ? (matchedQ.maximumMarks || matchedQ.marks || 10) : 10;
       let strokes = [];
+      let pagesData = [];
+      let canvasWidth = 800;
+      let canvasHeight = 600;
       if (ans.handwrittenData) {
         try {
           const parsed = typeof ans.handwrittenData === "string" ? JSON.parse(ans.handwrittenData) : ans.handwrittenData;
-          if (parsed && Array.isArray(parsed.strokes)) strokes = parsed.strokes;
+          if (parsed && Array.isArray(parsed.pages)) {
+            pagesData = parsed.pages;
+            strokes = parsed.pages.flatMap((pg) => (Array.isArray(pg.strokes) ? pg.strokes : []));
+          } else if (parsed && Array.isArray(parsed.strokes)) {
+            strokes = parsed.strokes;
+          }
+          if (parsed && parsed.canvasWidth) canvasWidth = parsed.canvasWidth;
+          if (parsed && parsed.canvasHeight) canvasHeight = parsed.canvasHeight;
         } catch (e) {}
       }
+
+      const startPageNum = globalPageCursor;
+      if (Array.isArray(ans.recognizedPages) && ans.recognizedPages.length > 0) {
+        for (const rp of ans.recognizedPages) {
+          sheetPages.push({
+            pageNumber: globalPageCursor++,
+            originalFileReference: rp.source_image_reference || ans.sourceImageReference || "",
+            processedFileReference: rp.generated_ocr_image_reference || ans.generatedOcrImageReference || "",
+            processingStatus: "COMPLETED",
+            rawText: rp.original_ocr_text || rp.text || "",
+            extractedText: rp.text || "",
+            originalOcrText: rp.original_ocr_text || rp.text || "",
+            suggestedCorrectedText: rp.suggested_corrected_text || rp.text || "",
+            confidence: rp.confidence ?? ans.confidence ?? 0.9,
+            provider: rp.provider || ans.provider || resolvedSheetProvider,
+            wordConfidence: rp.word_confidence || [],
+            boundingBoxes: rp.bounding_boxes || [],
+            textLayerType: "DIGITAL_PAD",
+            reviewStatus: ans.ocrReviewStatus || "PENDING_REVIEW",
+          });
+        }
+      } else {
+        sheetPages.push({
+          pageNumber: globalPageCursor++,
+          originalFileReference: ans.sourceImageReference || "",
+          processedFileReference: ans.generatedOcrImageReference || ans.sourceImageReference || "",
+          processingStatus: ans.hwrStatus === "Failed" ? "FAILED" : "COMPLETED",
+          rawText: ans.originalOcrText || ans.recognizedText || "",
+          extractedText: ans.recognizedText || "",
+          originalOcrText: ans.originalOcrText || ans.recognizedText || "",
+          suggestedCorrectedText: ans.suggestedCorrectedText || ans.recognizedText || "",
+          confidence: ans.confidence ?? 0.9,
+          provider: ans.provider || resolvedSheetProvider,
+          wordConfidence: ans.wordConfidence || [],
+          boundingBoxes: ans.boundingBoxes || [],
+          textLayerType: ans.provider === "digital_typed" ? "DIGITAL_TYPED" : "DIGITAL_PAD",
+          reviewStatus: ans.ocrReviewStatus || "PENDING_REVIEW",
+        });
+      }
+
       return {
         question_id: ans.questionId,
         question_number: String(qNum),
@@ -953,20 +1207,49 @@ export const processDigitalExamHWRBackground = async (sheetId, studentId, userId
         text: ans.recognizedText || "",
         answer_text: ans.recognizedText || "",
         recognizedText: ans.recognizedText || "",
+        original_ocr_text: ans.originalOcrText || ans.recognizedText || "",
+        suggested_corrected_text: ans.suggestedCorrectedText || ans.recognizedText || "",
+        verified_text: ans.verifiedText || "",
+        provider: ans.provider || resolvedSheetProvider,
+        word_confidence: ans.wordConfidence || [],
+        bounding_boxes: ans.boundingBoxes || [],
+        source_image_reference: ans.sourceImageReference || "",
+        generated_ocr_image_reference: ans.generatedOcrImageReference || "",
+        review_status: ans.ocrReviewStatus || "PENDING_REVIEW",
+        manual_correction_status: "UNMODIFIED",
         handwrittenData: ans.handwrittenData || "",
         strokes,
-        page_number: 1,
-        confidence: ans.confidence ?? 1.0,
+        pages: pagesData,
+        canvasWidth,
+        canvasHeight,
+        page_number: startPageNum,
+        confidence: ans.confidence ?? 0.9,
       };
     });
 
+    const firstImageRef =
+      digitalAnswers.find((da) => da.source_image_reference)?.source_image_reference ||
+      answerSheet.originalImageReference ||
+      "";
+
     answerSheet.answers = updatedAnswers;
+    answerSheet.pages = sheetPages;
     answerSheet.digital_answers = digitalAnswers;
+    answerSheet.questionWiseAnswers = digitalAnswers;
     answerSheet.extractedText = rawTextParts.join("\n\n");
+    answerSheet.digitizedText = rawTextParts.join("\n\n");
+    answerSheet.originalOcrText = rawOriginalParts.join("\n\n");
+    answerSheet.ocrProvider = resolvedSheetProvider;
+    if (firstImageRef) {
+      answerSheet.originalImageReference = firstImageRef;
+      answerSheet.documentReference = firstImageRef;
+    }
     answerSheet.processingStatus = "completed";
     answerSheet.ocrStatus = "completed";
     answerSheet.segmentationStatus = "completed";  // Digital is pre-segmented by question, mark completed
     answerSheet.submissionStatus = "Pending AI Evaluation";
+    answerSheet.uploadStatus = "AI Evaluation";
+    answerSheet.errorMessage = null;
     answerSheet.updatedBy = userId;
 
     await answerSheet.save();
@@ -986,16 +1269,30 @@ export const processDigitalExamHWRBackground = async (sheetId, studentId, userId
             evaluationStatus: "AWAITING_ANSWER_KEY",
             evaluationCurrentStep: "Waiting for an approved answer key",
             evaluationError: null,
+            submissionStatus: "Submitted",
+            uploadStatus: "Awaiting Answer Key",
           });
         } catch (dbErr) {
           logger.error(
             `Failed to set AWAITING_ANSWER_KEY status for digital AnswerSheet ${sheetId}: ${dbErr.message}`
           );
         }
-      } else {
+      } else if (err.message !== "EVALUATION_ALREADY_RUNNING") {
         logger.error(
           `Failed to trigger background evaluation pipeline after digital HWR: ${err.message}`
         );
+        try {
+          await AnswerSheet.findByIdAndUpdate(sheetId, {
+            evaluationStatus: "EVALUATION_FAILED",
+            evaluationCurrentStep: "Evaluation queueing failed",
+            evaluationError: err.message,
+            uploadStatus: "Evaluation Failed",
+          });
+        } catch (dbErr) {
+          logger.error(
+            `Failed to set EVALUATION_FAILED status for digital AnswerSheet ${sheetId}: ${dbErr.message}`
+          );
+        }
       }
     });
 
@@ -1128,9 +1425,27 @@ export const getStudentSubmissionStatus = async (studentId, examId) => {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Student not found");
   }
 
-  const exam = await Exam.findOne({ _id: examId, isDeleted: false })
+  let resolvedExamId = examId;
+  let exam = await Exam.findOne({ _id: resolvedExamId, isDeleted: false })
     .populate("subject", "name code semester")
     .lean();
+
+  let submission = null;
+  if (!exam) {
+    // Fallback: check if caller passed submissionId instead of examId
+    const subById = await AnswerSheet.findOne({
+      _id: examId,
+      student: studentId,
+      isDeleted: false,
+    }).lean();
+    if (subById && subById.exam) {
+      submission = subById;
+      resolvedExamId = subById.exam;
+      exam = await Exam.findOne({ _id: resolvedExamId, isDeleted: false })
+        .populate("subject", "name code semester")
+        .lean();
+    }
+  }
 
   if (!exam) {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Exam not found");
@@ -1143,11 +1458,13 @@ export const getStudentSubmissionStatus = async (studentId, examId) => {
     throw new ApiError(STATUS_CODES.FORBIDDEN, "You are not eligible to access this exam");
   }
 
-  const submission = await AnswerSheet.findOne({
-    student: studentId,
-    exam: examId,
-    isDeleted: false,
-  }).lean();
+  if (!submission) {
+    submission = await AnswerSheet.findOne({
+      student: studentId,
+      exam: resolvedExamId,
+      isDeleted: false,
+    }).lean();
+  }
 
   if (!submission) {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "No active exam session found. Start the exam first.");
@@ -1161,6 +1478,7 @@ export const getStudentSubmissionStatus = async (studentId, examId) => {
   const pipeline = mapInternalStatusToPipeline(submission, evaluation);
 
   return {
+    examId: resolvedExamId,
     submissionId: submission._id,
     submissionStatus: submission.submissionStatus,
     processingStatus: submission.processingStatus,
@@ -1207,14 +1525,23 @@ export const getStudentExamResult = async (studentId, examId) => {
     isDeleted: false,
   }).lean();
 
+  const pubStatus = submission.resultPublication?.status;
+  const isExplicitlyUnpublished =
+    pubStatus === "RESULT_UNPUBLISHED" || pubStatus === "READY_FOR_RESULT_PUBLICATION";
+  const isSheetPublished =
+    pubStatus === "RESULT_PUBLISHED" ||
+    (!isExplicitlyUnpublished &&
+      (submission.submissionStatus === "Published" ||
+        ["PUBLISHED", "published", "RESULT_PUBLISHED"].includes(evaluation?.evaluationStatus)));
+
   if (
     !evaluation ||
     submission.evaluationStatus === "EVALUATION_FAILED" ||
     evaluation.evaluationStatus === "EVALUATION_FAILED" ||
     evaluation.evaluationStatus === "FAILED" ||
     evaluation.evaluationStatus === "failed" ||
-    submission.resultPublication?.status !== "RESULT_PUBLISHED" ||
-    !["PUBLISHED", "published", "RESULT_PUBLISHED"].includes(evaluation.evaluationStatus)
+    !isSheetPublished ||
+    !["PUBLISHED", "published", "RESULT_PUBLISHED", "finalized"].includes(evaluation.evaluationStatus)
   ) {
     throw new ApiError(STATUS_CODES.FORBIDDEN, "Result is not available yet.");
   }
@@ -1230,9 +1557,9 @@ export const getStudentExamResult = async (studentId, examId) => {
       questionId: eq.questionId,
       questionNumber: matchedExQ ? matchedExQ.questionNumber : undefined,
       questionText: matchedExQ ? matchedExQ.questionText : "",
-      obtainedMarks: eq.finalAwardedMarks ?? eq.aiAwardedMarks ?? 0,
+      obtainedMarks: eq.finalAwardedMarks ?? eq.facultyAwardedMarks ?? eq.aiAwardedMarks ?? 0,
       maxMarks: matchedExQ ? matchedExQ.maximumMarks : eq.maxMarks ?? 0,
-      feedback: eq.feedback || "",
+      feedback: eq.facultyComment || eq.feedback || "",
     });
   }
 
@@ -1284,12 +1611,14 @@ export const getStudentResults = async (studentId) => {
     const subject = exam?.subject;
     return {
       id: ev._id,
+      answerSheetId: ev.answerSheet?._id,
       examId: exam?._id,
       examName: exam?.title || "Exam",
       subjectName: subject?.name || "Subject",
       subjectCode: subject?.code || "",
       finalScore: ev.obtainedMarks,
       totalScore: ev.totalMarks,
+      percentage: ev.percentage,
       grade: ev.grade || "N/A",
       status: ev.evaluationStatus.toLowerCase() === "published" ? "approved" : "pending",
       date: ev.updatedAt ? new Date(ev.updatedAt).toLocaleDateString() : new Date().toLocaleDateString()
@@ -1298,8 +1627,10 @@ export const getStudentResults = async (studentId) => {
 };
 
 export const requestReevaluation = async (studentId, evaluationId) => {
-  const evaluation = await Evaluation.findOne({ _id: evaluationId, isDeleted: false })
-    .populate("answerSheet");
+  const evaluation = await Evaluation.findOne({
+    $or: [{ _id: evaluationId }, { answerSheet: evaluationId }],
+    isDeleted: false,
+  }).populate("answerSheet");
 
   if (!evaluation) {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Evaluation record not found");

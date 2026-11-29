@@ -34,9 +34,7 @@ export const FacultyLayout: React.FC = () => {
       items: [
         { name: 'AI Evaluation Review', path: '/faculty/evaluations', icon: 'fact_check' },
         { name: 'Evaluation Queue', path: '/faculty/evaluation-queue', icon: 'playlist_play' },
-        { name: 'Review Evaluations', path: '/faculty/review-evaluations', icon: 'rate_review' },
         { name: 'Reference Answers', path: '/faculty/reference-answers', icon: 'verified' },
-        { name: 'Historical References', path: '/faculty/historical-references', icon: 'bookmarks' },
         { name: 'Review Calibration', path: '/faculty/calibration', icon: 'tune' },
         { name: 'AI Improvement', path: '/faculty/ai-improvement', icon: 'auto_fix_high' }
       ]
@@ -46,7 +44,6 @@ export const FacultyLayout: React.FC = () => {
       category: 'RESULTS & REPORTS',
       items: [
         { name: 'Analytics', path: '/faculty/analytics', icon: 'monitoring' },
-        { name: 'Advanced Analytics', path: '/faculty/advanced-analytics', icon: 'insights' },
         { name: 'Academic Reports', path: '/faculty/reports', icon: 'analytics' }
       ]
     },
@@ -57,6 +54,45 @@ export const FacultyLayout: React.FC = () => {
       ]
     }
   ];
+
+  const isNavItemActive = (item: { name: string; path: string }) => {
+    if (item.name === 'Dashboard') {
+      return location.pathname === '/faculty' || location.pathname === '/faculty/';
+    }
+    if (item.name === 'Exams') {
+      return (
+        location.pathname.startsWith('/faculty/exams') ||
+        location.pathname.startsWith('/faculty/answer-sheets') ||
+        location.pathname.startsWith('/faculty/create-exam')
+      );
+    }
+    if (item.name === 'AI Evaluation Review') {
+      return (
+        location.pathname.startsWith('/faculty/evaluations') ||
+        location.pathname.startsWith('/faculty/review-evaluations') ||
+        location.pathname.startsWith('/faculty/pending')
+      );
+    }
+    if (item.name === 'Reference Answers') {
+      return (
+        location.pathname.startsWith('/faculty/reference-answers') ||
+        location.pathname.startsWith('/faculty/historical-references')
+      );
+    }
+    if (item.name === 'Analytics') {
+      return (
+        location.pathname.startsWith('/faculty/analytics') ||
+        location.pathname.startsWith('/faculty/advanced-analytics')
+      );
+    }
+    if (item.name === 'Academic Reports') {
+      return (
+        location.pathname.startsWith('/faculty/reports') ||
+        location.pathname.startsWith('/faculty/results')
+      );
+    }
+    return location.pathname.startsWith(item.path);
+  };
 
   return (
     <div className={`min-h-screen bg-background text-on-surface flex ${theme === 'dark' ? 'dark' : ''}`}>
@@ -74,11 +110,7 @@ export const FacultyLayout: React.FC = () => {
                 {cat.category}
               </span>
               {cat.items.map((item) => {
-                const isActive = item.name === 'Dashboard' 
-                  ? location.pathname === '/faculty' || location.pathname === '/faculty/'
-                  : item.name === 'Exams'
-                    ? location.pathname.startsWith('/faculty/exams') || location.pathname.startsWith('/faculty/answer-sheets')
-                    : location.pathname.startsWith(item.path);
+                const isActive = isNavItemActive(item);
                 return (
                   <Link
                     key={item.name}
@@ -200,11 +232,7 @@ export const FacultyLayout: React.FC = () => {
               <div key={cat.category} className="space-y-1">
                 <span className="text-[9px] font-black text-outline uppercase tracking-wider block mb-1 px-4">{cat.category}</span>
                 {cat.items.map((item) => {
-                  const isActive = item.name === 'Dashboard' 
-                    ? location.pathname === '/faculty' || location.pathname === '/faculty/'
-                    : item.name === 'Exams'
-                      ? location.pathname.startsWith('/faculty/exams') || location.pathname.startsWith('/faculty/answer-sheets')
-                      : location.pathname.startsWith(item.path);
+                  const isActive = isNavItemActive(item);
                   return (
                     <Link
                       key={item.name}

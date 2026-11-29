@@ -26,8 +26,15 @@ import advancedAnalyticsService, {
   ReviewPriorityItem,
   SystemAlertsResponse,
 } from '../../services/advancedAnalytics.service';
+import { useNotifications } from '../../context/NotificationContext';
+import { getErrorMessage } from '../../utils/fileDownload';
 
-export const AdvancedAnalyticsDashboard: React.FC = () => {
+interface AdvancedAnalyticsDashboardProps {
+  embedded?: boolean;
+}
+
+export const AdvancedAnalyticsDashboard: React.FC<AdvancedAnalyticsDashboardProps> = ({ embedded = false }) => {
+  const { addToast } = useNotifications();
   const [activeTab, setActiveTab] = useState<'crossexam' | 'question' | 'aitrends' | 'priority' | 'monitoring'>('crossexam');
 
   // Filters State
@@ -118,7 +125,7 @@ export const AdvancedAnalyticsDashboard: React.FC = () => {
         }
       } catch (err: any) {
         console.error('Failed to fetch advanced analytics:', err);
-        setError(err?.message || 'Failed to compile advanced analytics data.');
+        setError(getErrorMessage(err, 'Failed to compile advanced analytics data.'));
       } finally {
         setLoading(false);
       }
@@ -138,28 +145,48 @@ export const AdvancedAnalyticsDashboard: React.FC = () => {
       setStudentTrend(res);
     } catch (err: any) {
       console.error('Failed to search student trend:', err);
+      addToast(getErrorMessage(err, 'Failed to search candidate performance trend.'), 'error');
     } finally {
       setLoadingStudent(false);
+    }
+  };
+
+  const handleExport = async (format: 'pdf' | 'excel' | 'csv') => {
+    setExportMenuOpen(false);
+    const params = { subjectId: selectedSubject, examId: selectedExam };
+    try {
+      if (format === 'pdf') {
+        await advancedAnalyticsService.exportPDF(params);
+      } else if (format === 'excel') {
+        await advancedAnalyticsService.exportExcel(params);
+      } else {
+        await advancedAnalyticsService.exportCSV(params);
+      }
+      addToast(`Advanced analytics ${format.toUpperCase()} report downloaded.`, 'success');
+    } catch (err: any) {
+      addToast(getErrorMessage(err, `Failed to export ${format.toUpperCase()} report.`), 'error');
     }
   };
 
   return (
     <div className="space-y-8 animate-fadeIn">
       {/* Header & Export Actions */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-outline-variant/30 pb-6">
-        <div className="text-left">
-          <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-black text-on-surface font-display">
-              Advanced Analytics & System Intelligence
-            </h1>
-            <span className="text-[10px] bg-primary/10 text-primary font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider">
-              Phase 5C
-            </span>
+      <div className={`flex flex-col md:flex-row md:items-center ${embedded ? 'justify-end' : 'justify-between border-b border-outline-variant/30 pb-6'} gap-4`}>
+        {!embedded && (
+          <div className="text-left">
+            <div className="flex items-center gap-3">
+              <h1 className="text-2xl font-black text-on-surface font-display">
+                Advanced Analytics & System Intelligence
+              </h1>
+              <span className="text-[10px] bg-primary/10 text-primary font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider">
+                Cross-Exam
+              </span>
+            </div>
+            <p className="text-xs text-outline mt-1 font-medium">
+              Cross-exam trends, long-term performance, pipeline monitoring, version history, and system intelligence.
+            </p>
           </div>
-          <p className="text-xs text-outline mt-1 font-medium">
-            Cross-exam trends, long-term performance, pipeline monitoring, version history, and system intelligence.
-          </p>
-        </div>
+        )}
 
         {/* Global Filters & Export */}
         <div className="flex flex-wrap items-center gap-3">
@@ -214,30 +241,21 @@ export const AdvancedAnalyticsDashboard: React.FC = () => {
             {exportMenuOpen && (
               <div className="absolute right-0 mt-2 w-52 bg-white dark:bg-surface-container border border-outline-variant/30 rounded-xl shadow-xl z-50 overflow-hidden text-left">
                 <button
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    advancedAnalyticsService.exportPDF({ subjectId: selectedSubject, examId: selectedExam });
-                  }}
+                  onClick={() => handleExport('pdf')}
                   className="w-full px-4 py-2.5 text-xs text-on-surface hover:bg-surface-container-high flex items-center gap-2.5 font-medium border-b border-outline-variant/10 cursor-pointer"
                 >
                   <span className="material-symbols-outlined text-red-500 text-sm">picture_as_pdf</span>
                   <span>Export PDF Report</span>
                 </button>
                 <button
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    advancedAnalyticsService.exportExcel({ subjectId: selectedSubject, examId: selectedExam });
-                  }}
+                  onClick={() => handleExport('excel')}
                   className="w-full px-4 py-2.5 text-xs text-on-surface hover:bg-surface-container-high flex items-center gap-2.5 font-medium border-b border-outline-variant/10 cursor-pointer"
                 >
                   <span className="material-symbols-outlined text-emerald-600 text-sm">table_chart</span>
                   <span>Export Excel (.xls)</span>
                 </button>
                 <button
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    advancedAnalyticsService.exportCSV({ subjectId: selectedSubject, examId: selectedExam });
-                  }}
+                  onClick={() => handleExport('csv')}
                   className="w-full px-4 py-2.5 text-xs text-on-surface hover:bg-surface-container-high flex items-center gap-2.5 font-medium cursor-pointer"
                 >
                   <span className="material-symbols-outlined text-blue-500 text-sm">csv</span>

@@ -42,13 +42,12 @@ import { sendSuccess } from "./src/helpers/response.js";
 
 const app = express();
 
-// 1. Security Headers Configuration using Helmet
+// 1. Security Headers Configuration using Helmet (allow iframe preview in AI Studio)
 app.use(
   helmet({
-    contentSecurityPolicy: env.NODE_ENV === "production" ? undefined : false,
+    contentSecurityPolicy: false,
     crossOriginEmbedderPolicy: false,
-    // Frames protections, prevent sniff, and basic XSS filters
-    frameguard: { action: "deny" },
+    frameguard: false,
     noSniff: true,
     xssFilter: true,
   })
@@ -79,46 +78,48 @@ app.use(globalLimiter);
 // 5. Response compression
 app.use(compression());
 
-// OCR Service Proxy configuration to Python FastAPI backend running at port 8000
-app.use(
-  createProxyMiddleware({
-    target: process.env.OCR_SERVICE_URL || "http://127.0.0.1:8000",
-    changeOrigin: true,
-    pathFilter: (pathname, req) => {
-      const url = req.originalUrl || req.url || pathname;
-      const matchPrefixes = [
-        "/api/student/answer-sheets",
-        "/api/v1/student/answer-sheets",
-        "/api/faculty/answer-sheets",
-        "/api/v1/faculty/answer-sheets",
-      ];
-      const matchesPrefix = matchPrefixes.some(prefix => url.startsWith(prefix));
-      if (!matchesPrefix) return false;
+// OCR Service Proxy configuration to Python FastAPI backend (only when OCR_SERVICE_URL is explicitly configured)
+if (process.env.OCR_SERVICE_URL) {
+  app.use(
+    createProxyMiddleware({
+      target: process.env.OCR_SERVICE_URL,
+      changeOrigin: true,
+      pathFilter: (pathname, req) => {
+        const url = req.originalUrl || req.url || pathname;
+        const matchPrefixes = [
+          "/api/student/answer-sheets",
+          "/api/v1/student/answer-sheets",
+          "/api/faculty/answer-sheets",
+          "/api/v1/faculty/answer-sheets",
+        ];
+        const matchesPrefix = matchPrefixes.some((prefix) => url.startsWith(prefix));
+        if (!matchesPrefix) return false;
 
-      // Do NOT proxy Express-specific review and publication routes
-      const isExpressRoute =
-        url.includes("review") ||
-        url.includes("publish") ||
-        url.includes("unpublish") ||
-        url.includes("finalize") ||
-        url.includes("approve") ||
-        url.includes("start-review") ||
-        url.includes("re-evaluation") ||
-        url.includes("revision");
+        // Do NOT proxy Express-specific review and publication routes
+        const isExpressRoute =
+          url.includes("review") ||
+          url.includes("publish") ||
+          url.includes("unpublish") ||
+          url.includes("finalize") ||
+          url.includes("approve") ||
+          url.includes("start-review") ||
+          url.includes("re-evaluation") ||
+          url.includes("revision");
 
-      return !isExpressRoute;
-    },
-    pathRewrite: (path) => {
-      if (path.startsWith("/api/student/answer-sheets")) {
-        return path.replace("/api/student/answer-sheets", "/api/v1/student/answer-sheets");
-      }
-      if (path.startsWith("/api/faculty/answer-sheets")) {
-        return path.replace("/api/faculty/answer-sheets", "/api/v1/faculty/answer-sheets");
-      }
-      return path;
-    },
-  })
-);
+        return !isExpressRoute;
+      },
+      pathRewrite: (pathStr) => {
+        if (pathStr.startsWith("/api/student/answer-sheets")) {
+          return pathStr.replace("/api/student/answer-sheets", "/api/v1/student/answer-sheets");
+        }
+        if (pathStr.startsWith("/api/faculty/answer-sheets")) {
+          return pathStr.replace("/api/faculty/answer-sheets", "/api/v1/faculty/answer-sheets");
+        }
+        return pathStr;
+      },
+    })
+  );
+}
 
 // 6. Built-in Parsers
 app.use(express.json({ limit: "15mb" }));
@@ -127,20 +128,28 @@ app.use(cookieParser());
 
 // 7. Static Uploads Security & Routing
 const uploadsPath = path.join(process.cwd(), "uploads");
+const serverUploadsPath = path.join(process.cwd(), "server", "uploads");
 if (!fs.existsSync(uploadsPath)) {
   fs.mkdirSync(uploadsPath, { recursive: true });
 }
 
 import jwt from "jsonwebtoken";
+import mongoose from "mongoose";
 import User from "./src/models/User.js";
 import AnswerSheet from "./src/models/AnswerSheet.js";
 import { ROLES } from "./src/constants/roles.js";
 
-app.use("/uploads", async (req, res, next) => {
+const serveUploadsMiddleware = async (req, res, next) => {
   try {
-    // Normalize any backslashes in request URL/path
+    // Normalize any backslashes in request URL/path and block path traversal
     if (req.url) {
       req.url = req.url.replace(/%5C|\\/gi, "/");
+      if (req.url.includes("..")) {
+        return res.status(STATUS_CODES.BAD_REQUEST).json({
+          success: false,
+          message: "Invalid file path.",
+        });
+      }
     }
 
     let token = null;
@@ -152,10 +161,39 @@ app.use("/uploads", async (req, res, next) => {
       token = req.query.token;
     }
 
+    const serveStaticFromDirs = () => {
+      const requestedName = path.basename((req.path || "").split("?")[0]);
+      if (requestedName && requestedName !== "." && requestedName !== "..") {
+        for (const baseDir of [uploadsPath, serverUploadsPath]) {
+          const resolvedBase = path.resolve(baseDir);
+          const candidate = path.resolve(resolvedBase, requestedName);
+          if (
+            candidate.startsWith(resolvedBase + path.sep) &&
+            fs.existsSync(candidate) &&
+            fs.statSync(candidate).isFile()
+          ) {
+            return res.sendFile(candidate);
+          }
+        }
+      }
+      express.static(uploadsPath)(req, res, () => {
+        if (fs.existsSync(serverUploadsPath)) {
+          return express.static(serverUploadsPath)(req, res, next);
+        }
+        return next();
+      });
+    };
+
     if (!token) {
       // Allow during local non-secure dev if explicitly bypassed or if mock mode
-      if (process.env.NODE_ENV === "test" || req.headers["x-test-auth"] || req.headers["x-user-id"] || process.env.ALLOW_MOCK_AUTH === "true" || process.env.NODE_ENV !== "production") {
-        return express.static(uploadsPath)(req, res, next);
+      if (
+        process.env.NODE_ENV === "test" ||
+        req.headers["x-test-auth"] ||
+        req.headers["x-user-id"] ||
+        process.env.ALLOW_MOCK_AUTH === "true" ||
+        process.env.NODE_ENV !== "production"
+      ) {
+        return serveStaticFromDirs();
       }
       return res.status(STATUS_CODES.UNAUTHORIZED).json({
         success: false,
@@ -164,6 +202,14 @@ app.use("/uploads", async (req, res, next) => {
     }
 
     const decoded = jwt.verify(token, env.JWT.ACCESS_SECRET);
+    const isDbOnline =
+      mongoose.connection.readyState === 1 && process.env.DB_MOCK_FALLBACK !== "true";
+
+    if (!isDbOnline) {
+      // MongoDB offline (Mock Mode): JWT signature is verified above; allow serving uploaded asset
+      return serveStaticFromDirs();
+    }
+
     const user = await User.findById(decoded.id || decoded._id);
     if (!user) {
       return res.status(STATUS_CODES.UNAUTHORIZED).json({ success: false, message: "Invalid user token." });
@@ -172,13 +218,14 @@ app.use("/uploads", async (req, res, next) => {
     if (user.role === ROLES.STUDENT) {
       const fileName = path.basename(req.path);
       if (fileName && fileName.length > 3) {
+        const escapedFileName = fileName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const sheet = await AnswerSheet.findOne({
           $or: [
-            { uploadedFileUrl: { $regex: fileName, $options: "i" } },
-            { "answers.handwrittenData": { $regex: fileName, $options: "i" } },
-            { "answers.fileUrl": { $regex: fileName, $options: "i" } }
+            { uploadedFileUrl: { $regex: escapedFileName, $options: "i" } },
+            { "answers.handwrittenData": { $regex: escapedFileName, $options: "i" } },
+            { "answers.fileUrl": { $regex: escapedFileName, $options: "i" } },
           ],
-          isDeleted: false
+          isDeleted: false,
         });
 
         if (sheet && sheet.student.toString() !== user._id.toString()) {
@@ -189,14 +236,16 @@ app.use("/uploads", async (req, res, next) => {
         }
       }
     }
-    return express.static(uploadsPath)(req, res, next);
+    return serveStaticFromDirs();
   } catch (err) {
     return res.status(STATUS_CODES.UNAUTHORIZED).json({
       success: false,
       message: "Unauthorized access to file.",
     });
   }
-});
+};
+
+app.use(["/uploads", "/api/uploads", "/api/v1/uploads"], serveUploadsMiddleware);
 
 // 8. Health Check Route
 app.get("/health", (req, res) => {
@@ -237,12 +286,33 @@ app.use(["/api/advanced-analytics", "/api/v1/advanced-analytics"], advancedAnaly
 app.use(["/api/reference-answers", "/api/v1/reference-answers"], referenceAnswerRoutes);
 app.use(["/api/calibration", "/api/v1/calibration"], calibrationRoutes);
 
+// Fallback routes for FastAPI student answer-sheets endpoints when OCR service is not running
+app.get(["/api/student/answer-sheets", "/api/v1/student/answer-sheets"], (req, res) => {
+  return sendSuccess(res, STATUS_CODES.OK, "Answer sheets retrieved", []);
+});
+
 // Swagger Documentation Endpoints
 app.get(["/api-docs.json", "/api/v1/api-docs.json"], (req, res) => {
   res.setHeader("Content-Type", "application/json");
   res.send(swaggerSpec);
 });
 app.use(["/api-docs", "/api/v1/api-docs"], swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+
+// Serve compiled React Frontend (client/dist)
+import { fileURLToPath } from "url";
+const __appFilename = fileURLToPath(import.meta.url);
+const __appDirname = path.dirname(__appFilename);
+const clientDistPath = path.resolve(__appDirname, "../client/dist");
+
+if (fs.existsSync(clientDistPath)) {
+  app.use(express.static(clientDistPath));
+  app.get("*", (req, res, next) => {
+    if (req.path.startsWith("/api") || req.path.startsWith("/uploads") || req.path.startsWith("/health")) {
+      return next();
+    }
+    return res.sendFile(path.join(clientDistPath, "index.html"));
+  });
+}
 
 // 10. 404 Route handler
 app.use("*", (req, res, next) => {

@@ -69,30 +69,36 @@ export const getAllSubjects = async (query = {}) => {
 
   const mongoQuery = { isDeleted: false };
 
-  if (search) {
+  if (search && typeof search === "string") {
+    const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     mongoQuery.$or = [
-      { name: { $regex: search, $options: "i" } },
-      { code: { $regex: search, $options: "i" } },
+      { name: { $regex: escapedSearch, $options: "i" } },
+      { code: { $regex: escapedSearch, $options: "i" } },
     ];
   }
 
-  if (isActive !== undefined) {
+  if (isActive !== undefined && isActive !== "") {
     mongoQuery.isActive = isActive === "true" || isActive === true;
   }
 
-  if (course) {
+  if (course && typeof course === "string") {
     mongoQuery.course = course;
   }
 
-  if (faculty) {
+  if (faculty && typeof faculty === "string") {
     mongoQuery.faculty = faculty;
   }
 
-  if (semester) {
-    mongoQuery.semester = Number(semester);
+  if (semester !== undefined && semester !== "") {
+    const semNum = Number(semester);
+    if (!Number.isNaN(semNum)) {
+      mongoQuery.semester = semNum;
+    }
   }
 
-  Object.assign(mongoQuery, filters);
+  if (filters.department && typeof filters.department === "string") {
+    mongoQuery.department = filters.department;
+  }
 
   const skip = (Number(page) - 1) * Number(limit);
   const limitNum = Number(limit);
@@ -191,19 +197,41 @@ export const deleteSubject = async (id, userId) => {
     throw new ApiError(STATUS_CODES.FORBIDDEN, "Access denied. You do not own this subject.");
   }
 
-  // Check future dependent data (Exams)
+  // Check dependent data (Exams, ReferenceAnswers, AnswerSheets)
   try {
     const Exam = mongoose.model("Exam");
-    const count = await Exam.countDocuments({ subject: id, isDeleted: false });
-    if (count > 0) {
+    const examCount = await Exam.countDocuments({ subject: id, isDeleted: { $ne: true } });
+    if (examCount > 0) {
       throw new ApiError(
         STATUS_CODES.CONFLICT,
-        "Cannot delete subject because active exams are linked to it."
+        `Cannot delete subject because ${examCount} active exam(s) are linked to it.`
       );
+    }
+
+    if (mongoose.models.ReferenceAnswer) {
+      const ReferenceAnswer = mongoose.model("ReferenceAnswer");
+      const refCount = await ReferenceAnswer.countDocuments({ subjectId: id, isDeleted: { $ne: true } });
+      if (refCount > 0) {
+        throw new ApiError(
+          STATUS_CODES.CONFLICT,
+          `Cannot delete subject because ${refCount} reference answer(s) are linked to it.`
+        );
+      }
+    }
+
+    if (mongoose.models.AnswerSheet) {
+      const AnswerSheet = mongoose.model("AnswerSheet");
+      const sheetCount = await AnswerSheet.countDocuments({ subject: id, isDeleted: { $ne: true } });
+      if (sheetCount > 0) {
+        throw new ApiError(
+          STATUS_CODES.CONFLICT,
+          `Cannot delete subject because ${sheetCount} student submission(s) are linked to it.`
+        );
+      }
     }
   } catch (err) {
     if (err.name === "ApiError") throw err;
-    console.warn("Unable to perform exam dependency check:", err);
+    console.warn("Unable to perform subject dependency check:", err);
   }
 
   subject.isDeleted = true;

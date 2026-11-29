@@ -41,8 +41,8 @@ export const getStudentDashboard = async (studentId) => {
   const upcomingExamsList = [];
 
   for (const exam of candidateExams) {
-    const submission = studentSubmissions.find(s => s.exam.toString() === exam._id.toString());
-    const evaluation = submission ? evaluations.find(ev => ev.answerSheet.toString() === submission._id.toString()) : null;
+    const submission = studentSubmissions.find(s => s.exam && s.exam.toString() === exam._id.toString());
+    const evaluation = submission ? evaluations.find(ev => ev.answerSheet && ev.answerSheet.toString() === submission._id.toString()) : null;
 
     const { status: resolvedStatus, canEnter, reason, startTime, endTime } = getExamStatusAndEligibility(exam, submission, evaluation, now);
 
@@ -129,6 +129,7 @@ export const getStudentDashboard = async (studentId) => {
 
     latestResult = {
       id: latestPublishedEvaluation._id,
+      answerSheetId: sheet._id,
       examId: exam._id,
       examTitle: exam.title,
       subjectCode: subCode,
@@ -145,6 +146,7 @@ export const getStudentDashboard = async (studentId) => {
 
   let pipeline = {
     submissionId: null,
+    examId: null,
     status: "idle",
     currentStage: null,
     progress: 0,
@@ -159,6 +161,7 @@ export const getStudentDashboard = async (studentId) => {
     const pipelineData = mapInternalStatusToPipeline(latestSubmission, submissionEvaluation);
     pipeline = {
       submissionId: latestSubmission._id,
+      examId: latestSubmission.exam || null,
       status: pipelineData.status,
       currentStage: pipelineData.stage,
       progress: pipelineData.progress,
@@ -166,6 +169,16 @@ export const getStudentDashboard = async (studentId) => {
   }
 
   return {
+    studentProfile: student
+      ? {
+          id: student._id,
+          name: student.name,
+          email: student.email,
+          rollNo: student.rollNo || student.studentId || "",
+          department: student.department || "",
+          semester: student.semester || "",
+        }
+      : null,
     activeExams: activeExamsList.length,
     upcomingExams: upcomingExamsList.length,
     completedExams: completedExams.length,
@@ -176,7 +189,8 @@ export const getStudentDashboard = async (studentId) => {
   };
 };
 
-export const getFacultyDashboard = async (facultyId) => {
+export const getFacultyDashboard = async (facultyId, options = {}) => {
+  const { subjectId } = options || {};
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
   const todayEnd = new Date();
@@ -184,18 +198,32 @@ export const getFacultyDashboard = async (facultyId) => {
 
   // 1. Subjects owned by this faculty
   const facultySubjects = await Subject.find({ faculty: facultyId, isDeleted: false });
-  const subjectIds = facultySubjects.map((s) => s._id);
+  const allSubjectIds = facultySubjects.map((s) => s._id);
+
+  // Optional subject filter scoped to faculty's own subjects
+  const filteredSubjectIds =
+    subjectId && allSubjectIds.some((id) => id.toString() === String(subjectId))
+      ? [allSubjectIds.find((id) => id.toString() === String(subjectId))]
+      : allSubjectIds;
 
   // 2. Exams created by or matching subjects of this faculty
-  const facultyExams = await Exam.find({
-    $or: [{ createdBy: facultyId }, { subject: { $in: subjectIds } }],
-    isDeleted: false,
-  });
+  const examQuery = subjectId
+    ? {
+        subject: subjectId,
+        $or: [{ createdBy: facultyId }, { subject: { $in: allSubjectIds } }],
+        isDeleted: false,
+      }
+    : {
+        $or: [{ createdBy: facultyId }, { subject: { $in: filteredSubjectIds } }],
+        isDeleted: false,
+      };
+
+  const facultyExams = await Exam.find(examQuery);
   const examIds = facultyExams.map((e) => e._id);
 
-  // 3. Today's Exams created by this faculty
+  // 3. Today's Exams belonging to this faculty (created by or assigned via subject)
   const todaysExams = await Exam.find({
-    createdBy: facultyId,
+    _id: { $in: examIds },
     examDate: { $gte: todayStart, $lte: todayEnd },
     isDeleted: false,
   }).populate("subject", "name code");
@@ -210,21 +238,35 @@ export const getFacultyDashboard = async (facultyId) => {
 
   const pendingEvaluations = await AnswerSheet.countDocuments({
     exam: { $in: examIds },
-    submissionStatus: { $in: ["Submitted", "Pending AI Evaluation", "Faculty Review"] },
+    submissionStatus: { $in: ["Submitted", "Pending AI Evaluation", "Faculty Review", "Pending", "Processing"] },
     isDeleted: false,
   });
 
   const completedEvaluations = await AnswerSheet.countDocuments({
     exam: { $in: examIds },
-    submissionStatus: "Published",
+    $or: [
+      { submissionStatus: { $in: ["Published", "Completed", "Evaluated", "Finalized"] } },
+      { reviewStatus: { $in: ["finalized", "published", "approved"] } },
+      { evaluationStatus: { $in: ["PUBLISHED", "FINALIZED", "finalized"] } },
+    ],
+    isDeleted: false,
+  });
+
+  const failedEvaluations = await AnswerSheet.countDocuments({
+    exam: { $in: examIds },
+    $or: [
+      { ocrStatus: "failed" },
+      { processingStatus: "failed" },
+      { submissionStatus: "Failed" },
+      { evaluationStatus: "EVALUATION_FAILED" },
+    ],
     isDeleted: false,
   });
 
   // 5. Query evaluations for charts & calculations
+  const sheetIds = await AnswerSheet.find({ exam: { $in: examIds }, isDeleted: false }).distinct("_id");
   const evaluations = await Evaluation.find({
-    answerSheet: {
-      $in: await AnswerSheet.find({ exam: { $in: examIds }, isDeleted: false }).distinct("_id"),
-    },
+    answerSheet: { $in: sheetIds },
     isDeleted: false,
   }).populate({
     path: "answerSheet",
@@ -239,27 +281,48 @@ export const getFacultyDashboard = async (facultyId) => {
   ];
 
   let totalPercentageSum = 0;
-  let publishedEvaluationCount = 0;
+  let gradedEvaluationCount = 0;
   let discrepancyFlags = 0;
 
-  evaluations.forEach((ev) => {
-    if (ev.evaluationStatus === "PUBLISHED") {
-      totalPercentageSum += ev.percentage || 0;
-      publishedEvaluationCount++;
+  const isCompletedStatus = (status, reviewStatus, isFinalized) => {
+    const s = String(status || "").toUpperCase();
+    const rs = String(reviewStatus || "").toLowerCase();
+    return (
+      isFinalized === true ||
+      ["PUBLISHED", "FINALIZED", "APPROVED", "COMPLETED"].includes(s) ||
+      ["finalized", "published", "approved"].includes(rs)
+    );
+  };
 
-      const pct = ev.percentage || 0;
+  evaluations.forEach((ev) => {
+    const completed = isCompletedStatus(
+      ev.evaluationStatus,
+      ev.reviewStatus,
+      ev.isFinalized || ev.facultyEvaluation?.isFinalized
+    );
+    if (completed) {
+      const pct = Number(ev.percentage ?? 0);
+      totalPercentageSum += pct;
+      gradedEvaluationCount++;
+
       if (pct < 40) distribution[0].amt++;
       else if (pct < 60) distribution[1].amt++;
       else if (pct < 80) distribution[2].amt++;
       else distribution[3].amt++;
     }
-    if (ev.evaluationStatus === "FACULTY_REVIEW") {
+    const statusUpper = String(ev.evaluationStatus || "").toUpperCase();
+    if (
+      statusUpper === "FACULTY_REVIEW" ||
+      statusUpper === "AI_COMPLETED" ||
+      ev.reviewStatus === "pending" ||
+      ev.reviewStatus === "in_review"
+    ) {
       discrepancyFlags++;
     }
   });
 
   const averageClassMarks =
-    publishedEvaluationCount > 0 ? (totalPercentageSum / publishedEvaluationCount).toFixed(1) : "0";
+    gradedEvaluationCount > 0 ? (totalPercentageSum / gradedEvaluationCount).toFixed(1) : "0";
 
   // 6. Recent Submissions
   const recentSubmissions = await AnswerSheet.find({
@@ -284,16 +347,23 @@ export const getFacultyDashboard = async (facultyId) => {
   });
 
   evaluations.forEach((ev) => {
-    if (ev.evaluationStatus === "PUBLISHED") {
+    const statusUpper = String(ev.evaluationStatus || "").toUpperCase();
+    if (statusUpper === "PUBLISHED") {
       recentActivity.push({
         type: "evaluation_completed",
         message: `Evaluation published for exam "${ev.answerSheet?.exam?.title || "Exam"}"`,
         createdAt: ev.updatedAt || ev.createdAt,
       });
-    } else if (ev.evaluationStatus === "FACULTY_REVIEW") {
+    } else if (statusUpper === "FINALIZED" || ev.isFinalized) {
+      recentActivity.push({
+        type: "evaluation_completed",
+        message: `Evaluation finalized for exam "${ev.answerSheet?.exam?.title || "Exam"}"`,
+        createdAt: ev.updatedAt || ev.createdAt,
+      });
+    } else if (statusUpper === "FACULTY_REVIEW" || statusUpper === "AI_COMPLETED") {
       recentActivity.push({
         type: "evaluation_started",
-        message: `Manual review pending for exam "${ev.answerSheet?.exam?.title || "Exam"}"`,
+        message: `Faculty review pending for exam "${ev.answerSheet?.exam?.title || "Exam"}"`,
         createdAt: ev.updatedAt || ev.createdAt,
       });
     }
@@ -310,6 +380,7 @@ export const getFacultyDashboard = async (facultyId) => {
       totalAnswerSheets,
       pendingEvaluations,
       completedEvaluations,
+      failedEvaluations,
       discrepancyFlags,
       averageClassMarks,
     },

@@ -44,11 +44,14 @@ def get_answer_key_service(
     return AnswerKeyService(repo)
 
 
-# Singleton PromptService instance
-_prompt_service = PromptService()
+# Lazy Singleton PromptService instance
+_prompt_service: PromptService | None = None
 
 def get_prompt_service() -> PromptService:
     """Dependency injector for PromptService (singleton)."""
+    global _prompt_service
+    if _prompt_service is None:
+        _prompt_service = PromptService()
     return _prompt_service
 
 

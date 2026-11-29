@@ -22,11 +22,19 @@ export const StudentUpload: React.FC = () => {
   const [uploadSuccess, setUploadSuccess] = useState(false);
 
   useEffect(() => {
-    adminService.getSubjects().then(data => {
-      setSubjects(data);
-      if (data.length > 0) setSelectedSubject(data[0].id);
-      setLoading(false);
-    });
+    adminService
+      .getSubjects()
+      .then((data) => {
+        const list = Array.isArray(data) ? data : [];
+        setSubjects(list);
+        if (list.length > 0) setSelectedSubject(list[0].id || (list[0] as any)._id || '');
+      })
+      .catch(() => {
+        setSubjects([]);
+      })
+      .finally(() => {
+        setLoading(false);
+      });
   }, []);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {

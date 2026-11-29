@@ -2,6 +2,7 @@ import answerSheetService from "../services/answerSheet.service.js";
 import { sendSuccess } from "../helpers/response.js";
 import { STATUS_CODES } from "../constants/statusCodes.js";
 import asyncHandler from "../utils/asyncHandler.js";
+import ApiError from "../utils/ApiError.js";
 
 export const createAnswerSheet = asyncHandler(async (req, res) => {
   const result = await answerSheetService.createAnswerSheet(req.body, req.user._id);
@@ -111,10 +112,46 @@ export const retryAnswerSheet = asyncHandler(async (req, res) => {
   return sendSuccess(res, STATUS_CODES.OK, "Retry process initiated", result);
 });
 
+export const updateAnswerOcrCorrection = asyncHandler(async (req, res) => {
+  const result = await answerSheetService.updateAnswerOcrCorrection(
+    req.params.id,
+    req.body,
+    req.user._id
+  );
+  return sendSuccess(
+    res,
+    STATUS_CODES.OK,
+    "OCR transcription verified and saved successfully",
+    result
+  );
+});
+
+export const getAnswerSheetPage = asyncHandler(async (req, res) => {
+  const result = await answerSheetService.getAnswerSheetPageFile(
+    req.params.id,
+    req.params.pageNumber,
+    req.query.type || "original",
+    req.user?._id,
+    req.user?.role
+  );
+  if (!result || (!result.filePath && !result.buffer)) {
+    return res.status(STATUS_CODES.NOT_FOUND).json({
+      success: false,
+      message: `Scanned page ${req.params.pageNumber} not found on disk for answer sheet ${req.params.id}.`,
+    });
+  }
+  res.setHeader("Content-Type", result.mimeType);
+  if (result.buffer) {
+    return res.send(result.buffer);
+  }
+  return res.sendFile(result.filePath);
+});
+
 export default {
   createAnswerSheet,
   getAnswerSheetById,
   getDigitalAnswers,
+  getAnswerSheetPage,
   getAllAnswerSheets,
   updateAnswerSheet,
   deleteAnswerSheet,
@@ -126,4 +163,5 @@ export default {
   getExamAnswerSheets,
   uploadAnswerSheets,
   retryAnswerSheet,
+  updateAnswerOcrCorrection,
 };

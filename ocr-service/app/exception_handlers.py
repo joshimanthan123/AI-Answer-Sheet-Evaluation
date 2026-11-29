@@ -41,9 +41,9 @@ class OCRProviderFailureException(OCRServiceException):
         super().__init__(message, "OCR_PROVIDER_FAILURE", 502)
 
 
-class AzureTimeoutException(OCRServiceException):
-    def __init__(self, message: str = "Connecting to Azure Vision services timed out."):
-        super().__init__(message, "AZURE_TIMEOUT", 504)
+class OCRTimeoutException(OCRServiceException):
+    def __init__(self, message: str = "Connecting to OCR provider timed out."):
+        super().__init__(message, "OCR_TIMEOUT", 504)
 
 
 def register_exception_handlers(app: FastAPI) -> None:

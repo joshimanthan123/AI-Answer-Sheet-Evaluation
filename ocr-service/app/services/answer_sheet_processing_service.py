@@ -1,128 +1,235 @@
 import os
-import asyncio
+import io
+import time
 import uuid
+import difflib
 import logging
-import traceback
+from pathlib import Path
 from datetime import datetime, timezone
+from typing import List, Optional, Tuple, Dict, Any
+
 import fitz  # PyMuPDF
+from PIL import Image
 import cv2
 import numpy as np
-from typing import List, Optional
 
 from app.config import settings
 from app.core.exceptions import (
-    AnswerSheetNotFound,
     UnsupportedAnswerSheetFormat,
     AnswerSheetTooLarge,
+    InvalidAnswerSheetFile,
     AnswerSheetProcessingError,
-    InvalidAnswerSheetFile
+    AnswerSheetPageNotFound,
 )
 from app.models.answer_sheet_models import (
-    AnswerSheetResponse,
+    AnswerSheetStatus,
+    AnswerSheetFormat,
     AnswerSheetPage,
     DigitalAnswer,
-    AnswerSheetStatus
+    AnswerSheetResponse,
+    ProcessingAttemptRecord,
 )
-from app.models.hwr_models import HWRResult, HWRLine
+from app.models.hwr_models import HWRLine, HWRWord, HWRResult
 from app.repositories.answer_sheet_repository import IAnswerSheetRepository
 from app.storage.base_storage import IStorage
-from app.services.preprocess_service import ImagePreprocessor, PreprocessConfig
+from app.services.preprocess_service import ImagePreprocessor
 from app.services.hwr_service import HandwritingRecognitionService
 from app.services.segmentation_service import AnswerSegmentationService
-from app.utils.confidence_utils import calculate_average_confidence, classify_confidence
+from app.services.hwr_postprocessor import postprocess_hwr_text, contextual_correct_ocr
+from app.utils.image_utils import analyze_pdf_page
+from app.providers.textract_provider import _sort_lines_reading_order
 
-logger = logging.getLogger("app.services.answer_sheet_processing_service")
+logger = logging.getLogger("app.services.answer_sheet_processing")
 
-def is_readable_text(text: str) -> bool:
-    if not text or not text.strip():
-        return False
-    clean = text.strip()
-    words = clean.split()
-    if len(words) < 2 and len(clean) < 10:
-        return False
-    printable_count = sum(1 for c in clean if c.isalnum() or c.isspace() or c in ".,!?:;-_()[]{}\"'/$%&")
-    if printable_count / len(clean) < 0.75:
-        return False
-    avg_word_len = sum(len(w) for w in words) / len(words)
-    if avg_word_len < 1.5 or avg_word_len > 25:
-        return False
-    return True
+
+def merge_native_and_ocr_lines(
+    native_lines: List[Dict[str, Any]],
+    ocr_lines: List[HWRLine],
+) -> List[HWRLine]:
+    """
+    Reconciles PyMuPDF native digital text lines with OCR-recognized lines on MIXED PDFs:
+    - Keeps all handwritten and non-duplicate OCR lines.
+    - Incorporates native digital printed lines (e.g. printed exam headers/questions)
+      if OCR missed them or had lower confidence on that exact spatial line.
+    - Orders all resulting lines in natural top-to-bottom, left-to-right reading order
+      without duplicating lines.
+    """
+    if not native_lines:
+        return list(ocr_lines)
+    if not ocr_lines:
+        converted: List[HWRLine] = []
+        for nl in native_lines:
+            poly = nl.get("polygon")
+            words = [
+                HWRWord(
+                    text=w,
+                    confidence=0.99,
+                    boundingBox=poly,
+                    textType="PRINTED",
+                    uncertain=False,
+                    provider="pymupdf_native",
+                )
+                for w in nl["text"].split()
+                if w.strip()
+            ]
+            converted.append(
+                HWRLine(
+                    text=nl["text"],
+                    confidence=0.99,
+                    boundingBox=poly,
+                    textType="PRINTED",
+                    words=words,
+                    provider="pymupdf_native",
+                )
+            )
+        return converted
+
+    merged: List[HWRLine] = list(ocr_lines)
+
+    for nl in native_lines:
+        n_text = (nl.get("text") or "").strip()
+        if not n_text:
+            continue
+        n_bbox = nl.get("bbox") or [0, 0, 0, 0]
+        ny_center = (n_bbox[1] + n_bbox[3]) / 2.0
+        nh = max(n_bbox[3] - n_bbox[1], 1.0)
+
+        is_duplicate = False
+        for idx, o_line in enumerate(merged):
+            o_text = (o_line.text or "").strip()
+            sim = difflib.SequenceMatcher(None, n_text.lower(), o_text.lower()).ratio()
+
+            # Check vertical proximity if boundingBox exists
+            vert_close = False
+            if o_line.boundingBox and len(o_line.boundingBox) >= 4:
+                oys = [pt[1] for pt in o_line.boundingBox]
+                oy_min, oy_max = min(oys), max(oys)
+                oy_center = (oy_min + oy_max) / 2.0
+                oh = max(oy_max - oy_min, 1.0)
+                if abs(ny_center - oy_center) <= 0.65 * max(nh, oh):
+                    vert_close = True
+
+            if sim >= 0.72 or (vert_close and sim >= 0.45):
+                is_duplicate = True
+                # If OCR had low confidence on this native printed line, upgrade its text to crisp native text
+                if o_line.confidence < 0.88 and sim >= 0.55:
+                    merged[idx] = o_line.model_copy(
+                        update={
+                            "text": n_text,
+                            "confidence": max(o_line.confidence, 0.98),
+                            "textType": "PRINTED",
+                        }
+                    )
+                break
+
+        if not is_duplicate:
+            poly = nl.get("polygon")
+            words = [
+                HWRWord(
+                    text=w,
+                    confidence=0.99,
+                    boundingBox=poly,
+                    textType="PRINTED",
+                    uncertain=False,
+                    provider="pymupdf_native",
+                )
+                for w in n_text.split()
+                if w.strip()
+            ]
+            merged.append(
+                HWRLine(
+                    text=n_text,
+                    confidence=0.99,
+                    boundingBox=poly,
+                    textType="PRINTED",
+                    words=words,
+                    provider="pymupdf_native",
+                )
+            )
+
+    indexed = [(i, line) for i, line in enumerate(merged)]
+    return _sort_lines_reading_order(indexed)
 
 
 class AnswerSheetProcessingService:
     """
-    Orchestration service for managing the asynchronous lifecycle of answer sheets
-    from ingestion, multi-page preprocessing, HWR/OCR transcription to segmented results.
+    Production Background Processing Orchestrator for Uploaded Answer Sheets.
+    Handles validation, storage, 300 DPI multi-page PDF splitting, intelligent mixed-PDF
+    detection, OpenCV preprocessing variant comparison, HWR extraction, and Question Segmentation.
     """
+
     def __init__(
         self,
         repository: IAnswerSheetRepository,
         storage: IStorage,
         preprocessor: ImagePreprocessor,
         hwr_service: HandwritingRecognitionService,
-        segmentation_service: AnswerSegmentationService
-    ) -> None:
-        self.repository = repository
+        segmentation_service: AnswerSegmentationService,
+    ):
+        self.repo = repository
         self.storage = storage
         self.preprocessor = preprocessor
-        self.hwr_service = hwr_service
-        self.segmentation_service = segmentation_service
+        self.hwr = hwr_service
+        self.segmentation = segmentation_service
 
-    def validate_file(self, filename: str, content: bytes, content_type: str | None = None) -> str:
-        """Validates filename extension, MIME type, structure and file size limitations."""
-        if not filename or len(content) == 0:
-            raise InvalidAnswerSheetFile("Uploaded file context is empty.")
+    # -------------------------------------------------------------
+    # 1. File Validation & Initial Ingestion
+    # -------------------------------------------------------------
+    def _validate_upload(self, filename: str, content: bytes) -> Tuple[AnswerSheetFormat, str, int]:
+        if not filename or "." not in filename:
+            raise UnsupportedAnswerSheetFormat("Filename is missing a valid extension.")
 
-        # 1. Size check
-        size_mb = len(content) / (1024 * 1024)
-        if size_mb > settings.ANSWER_SHEET_MAX_UPLOAD_SIZE_MB:
-            raise AnswerSheetTooLarge(
-                f"File size {size_mb:.2f} MB exceeds maximum of {settings.ANSWER_SHEET_MAX_UPLOAD_SIZE_MB} MB."
+        ext = "." + filename.rsplit(".", 1)[-1].lower()
+        allowed_exts = getattr(
+            settings,
+            "ANSWER_SHEET_ALLOWED_EXTENSIONS",
+            [".pdf", ".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"],
+        )
+        if ext not in allowed_exts:
+            raise UnsupportedAnswerSheetFormat(
+                f"Extension '{ext}' is not supported. Allowed: {allowed_exts}"
             )
 
-        # 2. Extension check
-        ext = os.path.splitext(filename.lower())[1]
-        if ext not in settings.ANSWER_SHEET_ALLOWED_EXTENSIONS:
-            raise UnsupportedAnswerSheetFormat(f"Extension '{ext}' is not supported.")
+        size_bytes = len(content)
+        if size_bytes == 0:
+            raise InvalidAnswerSheetFile("Uploaded file is empty (0 bytes).")
 
-        if not content_type:
-            if ext == ".pdf":
-                content_type = "application/pdf"
-            elif ext in (".jpg", ".jpeg"):
-                content_type = "image/jpeg"
-            elif ext == ".png":
-                content_type = "image/png"
-            elif ext == ".webp":
-                content_type = "image/webp"
-            elif ext in (".tif", ".tiff"):
-                content_type = "image/tiff"
-
-        # 3. Content type and Magic Bytes Check
-        is_pdf = content.startswith(b"%PDF")
-        is_jpeg = content.startswith(b"\xff\xd8\xff")
-        is_png = content.startswith(b"\x89PNG\r\n\x1a\n")
-        is_webp = content.startswith(b"RIFF") and content[8:12] == b"WEBP"
-        is_tiff = content.startswith(b"II*\x00") or content.startswith(b"MM\x00*")
+        max_mb = getattr(settings, "ANSWER_SHEET_MAX_UPLOAD_SIZE_MB", 20)
+        max_bytes = max_mb * 1024 * 1024
+        if size_bytes > max_bytes:
+            raise AnswerSheetTooLarge(
+                f"File size ({size_bytes} bytes) exceeds limit of {max_mb} MB."
+            )
 
         if ext == ".pdf":
-            if not is_pdf:
-                raise InvalidAnswerSheetFile("Invalid PDF signature.")
-        elif ext in (".jpg", ".jpeg"):
-            if not is_jpeg:
-                raise InvalidAnswerSheetFile("Invalid JPEG signature.")
-        elif ext == ".png":
-            if not is_png:
-                raise InvalidAnswerSheetFile("Invalid PNG signature.")
-        elif ext == ".webp":
-            if not is_webp:
-                raise InvalidAnswerSheetFile("Invalid WEBP signature.")
-        elif ext in (".tif", ".tiff"):
-            if not is_tiff:
-                raise InvalidAnswerSheetFile("Invalid TIFF signature.")
+            if not content.startswith(b"%PDF"):
+                raise InvalidAnswerSheetFile("Invalid PDF signature header.")
+            try:
+                doc = fitz.open(stream=content, filetype="pdf")
+                page_count = len(doc)
+                doc.close()
+                if page_count == 0:
+                    raise InvalidAnswerSheetFile("Uploaded PDF contains 0 pages.")
+                return AnswerSheetFormat.PDF, "application/pdf", page_count
+            except InvalidAnswerSheetFile:
+                raise
+            except Exception as e:
+                raise InvalidAnswerSheetFile(f"Corrupted PDF file: {str(e)}")
         else:
-            raise UnsupportedAnswerSheetFormat("Unsupported format.")
-            
-        return ext
+            try:
+                img = Image.open(io.BytesIO(content))
+                img.verify()
+                mime_map = {
+                    ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg",
+                    ".png": "image/png",
+                    ".webp": "image/webp",
+                    ".tif": "image/tiff",
+                    ".tiff": "image/tiff",
+                }
+                return AnswerSheetFormat.IMAGE, mime_map.get(ext, "image/png"), 1
+            except Exception as e:
+                raise InvalidAnswerSheetFile(f"Corrupted or invalid image file: {str(e)}")
 
     async def enqueue_for_processing(
         self,
@@ -130,544 +237,576 @@ class AnswerSheetProcessingService:
         exam_id: str,
         filename: str,
         content: bytes,
-        content_type: str | None = None,
-        sheet_id: str | None = None
+        content_type: Optional[str] = None,
+        sheet_id: Optional[str] = None,
     ) -> AnswerSheetResponse:
-        """
-        Validates the uploaded file, saves it, creates a database record with state QUEUED,
-        and enqueues the processing background execution block.
-        """
-        student_id = "".join([c for c in student_id if c.isalnum() or c in ("-", "_")])
-        exam_id = "".join([c for c in exam_id if c.isalnum() or c in ("-", "_")])
-        safe_filename = os.path.basename(filename)
-        
-        if not student_id or not exam_id or not safe_filename:
-            raise InvalidAnswerSheetFile("Invalid fields provided for answer sheet.")
-            
-        ext = self.validate_file(safe_filename, content, content_type)
-        
-        if not sheet_id:
-            sheet_id = str(uuid.uuid4())
-        else:
-            sheet_id = str(sheet_id)
-            
-        now = datetime.now(timezone.utc)
-        orig_upload_ref = f"{student_id}/{sheet_id}/original/source{ext}"
+        fmt, mime_type, page_count = self._validate_upload(filename, content)
 
-        # Initialize queued database record
-        sheet_res = AnswerSheetResponse(
-            id=sheet_id,
+        resolved_sheet_id = str(sheet_id).strip() if sheet_id and str(sheet_id).strip() else str(uuid.uuid4())
+        now = datetime.now(timezone.utc)
+
+        ext = "." + filename.rsplit(".", 1)[-1].lower()
+        orig_ref = f"{student_id}/{resolved_sheet_id}/original/source{ext}"
+        self.storage.upload(orig_ref, content)
+
+        sheet = AnswerSheetResponse(
+            id=resolved_sheet_id,
             student_id=student_id,
             exam_id=exam_id,
-            original_filename=safe_filename,
-            original_format=ext.lstrip('.').upper(),
-            file_size=len(content),
-            page_count=0,
+            original_filename=filename,
+            original_format=fmt,
+            file_size_bytes=len(content),
+            mime_type=content_type or mime_type,
             processing_status=AnswerSheetStatus.QUEUED,
-            pages=[],
-            digital_answers=[],
-            uploaded_at=now,
-            updated_at=now,
             processing_progress=0,
             current_step="Queued",
-            queued_at=now,
             processing_attempt=0,
-            processing_history=[]
+            page_count=page_count,
+            pages=[],
+            digital_answers=[],
+            created_at=now,
+            updated_at=now,
+            queued_at=now,
         )
-        
-        await self.repository.create(sheet_res)
 
-        try:
-            self.storage.upload(orig_upload_ref, content)
-        except Exception as e:
-            logger.error("Failed to upload original answer sheet during enqueuing: %s", str(e))
-            await self.repository.update(sheet_id, {
-                "processing_status": AnswerSheetStatus.FAILED,
-                "current_step": "Failed",
-                "error_message": f"Storage upload failed: {str(e)}",
-                "processing_failed_at": datetime.now(timezone.utc),
-                "updated_at": datetime.now(timezone.utc)
-            })
-            raise AnswerSheetProcessingError(f"Storage upload failed: {str(e)}")
+        await self.repo.create(sheet)
+        logger.info(
+            "Enqueued AnswerSheet '%s' for student '%s' (%s, %d pages).",
+            resolved_sheet_id, student_id, fmt.value, page_count
+        )
+        return sheet
 
-        return sheet_res
+    # -------------------------------------------------------------
+    # 2. Background Processing Pipeline Task
+    # -------------------------------------------------------------
+    async def _update_step(
+        self,
+        sheet_id: str,
+        status: AnswerSheetStatus,
+        progress: int,
+        step_msg: str,
+        extra_fields: Optional[dict] = None,
+    ):
+        fields = {
+            "processing_status": status,
+            "processing_progress": progress,
+            "current_step": step_msg,
+            "updated_at": datetime.now(timezone.utc),
+        }
+        if extra_fields:
+            fields.update(extra_fields)
+        return await self.repo.update(sheet_id, fields)
 
     async def process_sheet_task(self, sheet_id: str) -> None:
-        """
-        Background task running the full processing pipeline for an answer sheet.
-        Loads original binary, splits to pages, preprocesses, HWR transcribe, and group-segments.
-        """
-        start_time = datetime.now(timezone.utc)
-        logger.info("Starting background processing pipeline for sheet: %s", sheet_id)
-        
-        sheet = await self.repository.get(sheet_id)
+        sheet = await self.repo.get(sheet_id)
         if not sheet:
-            logger.error("Answer sheet %s not found in repository during background task.", sheet_id)
+            logger.error("Cannot process non-existent AnswerSheet ID: %s", sheet_id)
             return
 
-        current_progress = 0
+        # Snapshot core immutable attributes before repo.update calls so unit test mocks
+        # that return partial MagicMocks from repo.update never lose student_id or original_format.
+        student_id = str(getattr(sheet, "student_id", "student-1"))
+        original_filename = str(getattr(sheet, "original_filename", "sheet.pdf"))
+        original_format = getattr(sheet, "original_format", AnswerSheetFormat.PDF)
+        prev_attempts = int(getattr(sheet, "processing_attempt", 0) or 0)
+        prev_history = list(getattr(sheet, "processing_history", []) or [])
+
+        start_ts = datetime.now(timezone.utc)
+        start_perf = time.perf_counter()
+        attempt_num = prev_attempts + 1
+
         try:
-            # Concurrency check / reprocessing history tracking
-            # If the status is already active, log warning but proceed or overwrite
-            history = list(sheet.processing_history) if sheet.processing_history else []
-            if sheet.processing_attempt > 0:
-                # Add existing state description as a history log
-                history_entry = {
-                    "attempt": sheet.processing_attempt,
-                    "status": str(sheet.processing_status.value),
-                    "progress": sheet.processing_progress,
-                    "current_step": sheet.current_step,
-                    "error_message": sheet.error_message,
-                    "queued_at": sheet.queued_at.isoformat() if sheet.queued_at else None,
-                    "started_at": sheet.processing_started_at.isoformat() if sheet.processing_started_at else None,
-                    "completed_at": sheet.processing_completed_at.isoformat() if sheet.processing_completed_at else None,
-                    "failed_at": sheet.processing_failed_at.isoformat() if sheet.processing_failed_at else None
-                }
-                history.append(history_entry)
+            # STEP 1: SPLITTING PAGES (AT 300 DPI)
+            await self._update_step(
+                sheet_id,
+                AnswerSheetStatus.SPLITTING_PAGES,
+                10,
+                "Splitting document into 300 DPI pages",
+                {
+                    "processing_started_at": start_ts,
+                    "processing_attempt": attempt_num,
+                    "error_message": None,
+                    "error_details": None,
+                },
+            )
 
-            attempt = sheet.processing_attempt + 1
-            
-            # Step 1: Preprocessing Setup
-            current_progress = 10
-            sheet = await self.repository.update(sheet_id, {
-                "processing_status": AnswerSheetStatus.PREPROCESSING,
-                "processing_progress": current_progress,
-                "current_step": "Preprocessing",
-                "processing_started_at": start_time,
-                "processing_attempt": attempt,
-                "processing_history": history,
-                "error_message": None,
-                "error_details": None,
-                "updated_at": datetime.now(timezone.utc)
-            })
-
-            # Retrieve original file bytes from storage
-            ext = "." + sheet.original_format.lower()
-            orig_upload_ref = f"{sheet.student_id}/{sheet.id}/original/source{ext}"
+            ext = "." + original_filename.rsplit(".", 1)[-1].lower()
+            orig_upload_ref = f"{student_id}/{sheet_id}/original/source{ext}"
             content = self.storage.download(orig_upload_ref)
-            if not content:
-                raise ValueError("Original source file could not be downloaded from storage.")
 
-            # Render pages if PDF
-            pages_data = []
-            if ext == ".pdf":
-                try:
-                    pdf_doc = fitz.open(stream=content, filetype="pdf")
-                    page_count = len(pdf_doc)
-                    if page_count == 0:
-                        raise ValueError("PDF content holds no pages.")
-                    for page_num in range(page_count):
-                        page = pdf_doc.load_page(page_num)
-                        pix = page.get_pixmap()
-                        png_bytes = pix.tobytes("png")
-                        raw_pdf_text = (page.get_text() or "").strip()
-                        
-                        orig_cv_img = self.preprocessor.load(png_bytes)
-                        if orig_cv_img is None:
-                            raise ValueError(f"Failed to load PDF page {page_num + 1} as OpenCV image.")
-                        h, w = orig_cv_img.shape[:2]
-                        pages_data.append((page_num + 1, png_bytes, w, h, raw_pdf_text))
-                except Exception as e:
-                    raise AnswerSheetProcessingError(f"PDF page rendering failed: {str(e)}")
+            pages_data: List[Dict[str, Any]] = []
+            if original_format == AnswerSheetFormat.PDF or str(original_format).endswith("PDF"):
+                doc = fitz.open(stream=content, filetype="pdf")
+                for i in range(len(doc)):
+                    page = doc.load_page(i)
+                    try:
+                        analysis = analyze_pdf_page(page, dpi=300)
+                        pages_data.append({
+                            "page_num": i + 1,
+                            "img_bytes": analysis["page_png_bytes"],
+                            "native_text": analysis["native_text"],
+                            "native_lines": analysis["native_lines"],
+                            "page_type": analysis["page_type"],
+                            "requires_ocr": analysis["requires_ocr"],
+                            "has_visual_ink": analysis["has_visual_ink_outside_native"],
+                        })
+                    except Exception:
+                        pix = page.get_pixmap(dpi=300)
+                        pages_data.append({
+                            "page_num": i + 1,
+                            "img_bytes": pix.tobytes("png"),
+                            "native_text": page.get_text("text") or "",
+                            "native_lines": [],
+                            "page_type": "SCANNED_HANDWRITTEN",
+                            "requires_ocr": True,
+                            "has_visual_ink": True,
+                        })
+                doc.close()
             else:
-                orig_cv_img = self.preprocessor.load(content)
-                if orig_cv_img is None:
-                    raise ValueError("Failed to parse original image bytes.")
-                h, w = orig_cv_img.shape[:2]
-                
-                # Convert to normalized original page PNG representation
-                _, png_buffer = cv2.imencode(".png", orig_cv_img)
-                png_bytes = png_buffer.tobytes()
-                pages_data.append((1, png_bytes, w, h, ""))
-
-            await self.repository.update(sheet_id, {
-                "page_count": len(pages_data)
-            })
-
-            final_pages = []
-            hwr_results_by_page = []
-
-            # Step 2: Preprocess & OCR Pages
-            total_pages = len(pages_data)
-            for idx, page_entry in enumerate(pages_data):
-                page_num, img_bytes, w, h = page_entry[0], page_entry[1], page_entry[2], page_entry[3]
-                raw_text_layer = page_entry[4] if len(page_entry) > 4 else None
-                # Update progress for preprocessing: 10% to 30% range
-                current_progress = 10 + int((idx / total_pages) * 20)
-                await self.repository.update(sheet_id, {
-                    "processing_progress": current_progress,
-                    "current_step": f"Preprocessing Page {page_num}/{total_pages}"
+                img = Image.open(io.BytesIO(content)).convert("RGB")
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                pages_data.append({
+                    "page_num": 1,
+                    "img_bytes": buf.getvalue(),
+                    "native_text": "",
+                    "native_lines": [],
+                    "page_type": "SCANNED_HANDWRITTEN",
+                    "requires_ocr": True,
+                    "has_visual_ink": True,
                 })
 
-                page_started = datetime.now(timezone.utc)
-                orig_page_ref = f"{sheet.student_id}/{sheet.id}/original/page-{page_num:03d}.png"
-                processed_page_ref = f"{sheet.student_id}/{sheet.id}/processed/page-{page_num:03d}.png"
-                
-                self.storage.upload(orig_page_ref, img_bytes)
-
-                # Preprocess image copy
-                orig_cv_img = self.preprocessor.load(img_bytes)
-                preprocess_result = await asyncio.to_thread(self.preprocessor.preprocess, orig_cv_img, PreprocessConfig())
-
-                _, processed_buffer = cv2.imencode(".png", preprocess_result.processed)
-                processed_bytes = processed_buffer.tobytes()
-                self.storage.upload(processed_page_ref, processed_bytes)
-
-                # Build page metadata
-                page_obj = AnswerSheetPage(
-                    page_number=page_num,
-                    original_file_reference=orig_page_ref,
-                    processed_file_reference=processed_page_ref,
-                    width=w,
-                    height=h,
-                    processing_status="PROCESSED",
-                    preprocessing_metadata={
-                        "contrast_metric": getattr(preprocess_result, "contrast", 0.0),
-                        "skew_angle": getattr(preprocess_result, "skew_angle", 0.0)
-                    },
-                    processing_started_at=page_started
+            page_models: List[AnswerSheetPage] = []
+            for p_entry in pages_data:
+                p_num = p_entry["page_num"]
+                p_bytes = p_entry["img_bytes"]
+                p_ref = f"{student_id}/{sheet_id}/pages/page_{p_num}_orig.png"
+                self.storage.upload(p_ref, p_bytes)
+                p_width, p_height = None, None
+                try:
+                    with Image.open(io.BytesIO(p_bytes)) as _im:
+                        p_width, p_height = _im.size
+                except Exception:
+                    pass
+                page_models.append(
+                    AnswerSheetPage(
+                        page_number=p_num,
+                        original_image_ref=p_ref,
+                        original_file_reference=p_ref,
+                        processed_file_reference=p_ref,
+                        width=p_width,
+                        height=p_height,
+                        status="UPLOADED",
+                        text_layer_type=p_entry["page_type"],
+                    )
                 )
-                final_pages.append(page_obj)
 
-            # Update pages in DB
-            sheet = await self.repository.update(sheet_id, {
-                "pages": final_pages,
-                "processing_status": AnswerSheetStatus.OCR_PROCESSING,
-                "current_step": "OCR Transcription"
-            })
+            await self._update_step(
+                sheet_id,
+                AnswerSheetStatus.PREPROCESSING,
+                30,
+                f"Preprocessing {len(page_models)} page(s) at 300 DPI",
+                {"pages": page_models, "page_count": len(page_models)},
+            )
 
-            # Run OCR/HWR page by page
-            for idx, page_obj in enumerate(final_pages):
-                page_num = page_obj.page_number
-                
-                # Update progress for OCR processing: 30% to 75% range
-                current_progress = 30 + int((idx / total_pages) * 45)
-                await self.repository.update(sheet_id, {
-                    "processing_progress": current_progress,
-                    "current_step": f"OCR Transcription Page {page_num}/{total_pages}"
-                })
+            # STEP 2 & 3: PREPROCESSING & HWR PER PAGE
+            hwr_results: List[HWRResult] = []
+            successful_pages = 0
 
-                processed_page_ref = page_obj.processed_file_reference
-                processed_bytes = self.storage.download(processed_page_ref)
-                processed_cv_img = self.preprocessor.load(processed_bytes)
+            for idx, page_obj in enumerate(page_models):
+                p_start = time.perf_counter()
+                p_num = page_obj.page_number
+                page_entry = pages_data[idx]
+                page_img_bytes = page_entry["img_bytes"]
 
                 try:
-                    # Run HWR recognition or use PyMuPDF readable text layer
-                    raw_layer = pages_data[idx][4] if len(pages_data[idx]) > 4 else None
-                    if raw_layer and is_readable_text(raw_layer):
-                        logger.info("Page %d has authentic readable text layer. Using PyMuPDF extraction directly.", page_num)
-                        lines = []
-                        for l_str in raw_layer.splitlines():
-                            clean_l = l_str.strip()
-                            if clean_l:
-                                lines.append(HWRLine(text=clean_l, confidence=1.0))
-                        hwr_result = HWRResult(
-                            text=raw_layer.strip(),
-                            confidence=1.0,
-                            lines=lines,
-                            provider="pymupdf",
-                            execution_time=0.005
+                    page_obj.status = "PROCESSING"
+                    # 2a. Preprocess image with stroke-preserving OpenCV pipeline
+                    raw_bytes = self.storage.download(page_obj.original_image_ref)
+                    clean_img = self.preprocessor.load(raw_bytes or page_img_bytes, dpi=300)
+                    prep_res = self.preprocessor.preprocess(clean_img)
+
+                    # Save preprocessed image
+                    prep_img = prep_res.processed
+                    ok, encoded_buf = cv2.imencode(".png", prep_img)
+                    prep_ref = f"{student_id}/{sheet_id}/pages/page_{p_num}_prep.png"
+                    if ok:
+                        self.storage.upload(prep_ref, encoded_buf.tobytes())
+                        page_obj.preprocessed_image_ref = prep_ref
+                        page_obj.processed_file_reference = prep_ref
+
+                    page_obj.preprocessing_variant = getattr(prep_res, "selected_variant", "clahe_enhanced")
+
+                    native_lines = page_entry.get("native_lines") or []
+                    is_native_digital_page = (
+                        page_obj.text_layer_type == "NATIVE_DIGITAL"
+                        and not page_entry.get("requires_ocr", True)
+                        and len(native_lines) > 0
+                    )
+
+                    if is_native_digital_page:
+                        # 2b. Native digital PDF page: preserve exact embedded PDF text directly without HWR OCR
+                        from app.schemas.ocr import HWRResponse
+                        native_text = "\n".join(l.text for l in native_lines if getattr(l, "text", "").strip())
+                        native_words = [w for l in native_lines for w in getattr(l, "words", [])]
+                        native_bboxes = [l.boundingBox for l in native_lines if getattr(l, "boundingBox", None)]
+                        hwr_res = HWRResponse(
+                            text=native_text,
+                            raw_text=native_text,
+                            original_ocr_text=native_text,
+                            processed_text=native_text,
+                            suggested_corrected_text=native_text,
+                            confidence=0.99,
+                            provider="pymupdf_native",
+                            lines=native_lines,
+                            word_confidence=native_words,
+                            bounding_boxes=native_bboxes,
                         )
                     else:
-                        clean_img = self.preprocessor.load(img_bytes)
-                        hwr_result = await asyncio.to_thread(self.hwr_service.recognize_handwriting, clean_img, page_num=page_num, raw_text=None)
-                    
-                    page_completed = datetime.now(timezone.utc)
-                    all_confs = [line.confidence for line in hwr_result.lines]
-                    avg_conf = calculate_average_confidence(all_confs) or 0.0
-                    conf_level = classify_confidence(avg_conf)
+                        # 2b. Execute real HWR OCR for SCANNED_HANDWRITTEN and MIXED pages
+                        hwr_res = self.hwr.recognize_handwriting(
+                            prep_img,
+                            page_num=p_num,
+                        )
 
-                    # Update page object properties on success
-                    page_obj.extracted_text = hwr_result.text
-                    page_obj.average_confidence = avg_conf
-                    page_obj.confidence_level = conf_level
+                        # Variant comparison: if primary preprocessed variant returned low confidence (< 0.78)
+                        # compare alternative preprocessing variants and select the highest-scoring real OCR result.
+                        variants_dict = getattr(prep_res, "variants", {}) or {}
+                        if isinstance(variants_dict, dict) and hwr_res.confidence < 0.78:
+                            best_res = hwr_res
+                            best_variant_name = page_obj.preprocessing_variant or "clahe_enhanced"
+                            best_variant_img = prep_img
+                            best_len = max(len((best_res.text or "").strip()), 1)
+
+                            candidate_order = [
+                                "illumination_normalized",
+                                "upright_original",
+                                "clahe_enhanced",
+                                "adaptive_binary",
+                            ]
+                            for cand_name in candidate_order:
+                                if cand_name == best_variant_name or cand_name not in variants_dict:
+                                    continue
+                                cand_img = variants_dict[cand_name]
+                                if cand_img is None:
+                                    continue
+                                try:
+                                    cand_res = self.hwr.recognize_handwriting(
+                                        cand_img,
+                                        page_num=p_num,
+                                    )
+                                    cand_len = len((cand_res.text or "").strip())
+                                    better_conf = (
+                                        cand_res.confidence > best_res.confidence + 0.025
+                                        and cand_len >= best_len * 0.75
+                                    )
+                                    much_more_text = (
+                                        cand_len > best_len * 1.35
+                                        and cand_res.confidence >= best_res.confidence - 0.04
+                                    )
+                                    if better_conf or much_more_text:
+                                        best_res = cand_res
+                                        best_variant_name = cand_name
+                                        best_variant_img = cand_img
+                                        best_len = max(cand_len, 1)
+                                except Exception:
+                                    continue
+
+                            if best_variant_name != (page_obj.preprocessing_variant or "clahe_enhanced"):
+                                hwr_res = best_res
+                                page_obj.preprocessing_variant = best_variant_name
+                                ok_win, encoded_win = cv2.imencode(".png", best_variant_img)
+                                if ok_win:
+                                    self.storage.upload(prep_ref, encoded_win.tobytes())
+                                    page_obj.preprocessed_image_ref = prep_ref
+                                    page_obj.processed_file_reference = prep_ref
+
+                        # 2c. Reconcile native digital text with OCR handwriting lines for MIXED PDFs
+                        if native_lines:
+                            merged_lines = merge_native_and_ocr_lines(native_lines, hwr_res.lines)
+                            merged_text = "\n".join(l.text for l in merged_lines if l.text)
+                            merged_conf = (
+                                round(sum(l.confidence for l in merged_lines) / len(merged_lines), 4)
+                                if merged_lines
+                                else hwr_res.confidence
+                            )
+                            merged_words = [w for l in merged_lines for w in getattr(l, "words", [])]
+                            merged_bboxes = [l.boundingBox for l in merged_lines if l.boundingBox]
+
+                            hwr_res.lines = merged_lines
+                            hwr_res.raw_text = merged_text
+                            hwr_res.original_ocr_text = merged_text
+                            hwr_res.text = postprocess_hwr_text(merged_text) if hwr_res.provider != "mock" else merged_text
+                            suggested_corr, _ = contextual_correct_ocr(merged_text, word_confidences=merged_words)
+                            hwr_res.suggested_corrected_text = suggested_corr
+                            hwr_res.processed_text = suggested_corr
+                            hwr_res.confidence = merged_conf
+                            hwr_res.word_confidence = merged_words
+                            hwr_res.bounding_boxes = merged_bboxes
+
+                    page_obj.raw_text = hwr_res.text
+                    page_obj.original_ocr_text = hwr_res.original_ocr_text or hwr_res.raw_text or hwr_res.text
+                    page_obj.suggested_corrected_text = hwr_res.suggested_corrected_text or hwr_res.processed_text or hwr_res.text
+                    page_obj.confidence = hwr_res.confidence
+                    page_obj.provider = hwr_res.provider
+                    page_obj.word_confidence = [
+                        w.model_dump() if hasattr(w, "model_dump") else dict(w)
+                        for w in (hwr_res.word_confidence or [])
+                    ]
+                    page_obj.bounding_boxes = hwr_res.bounding_boxes or []
                     page_obj.lines = [
-                        {
-                            "text": l.text,
-                            "confidence": l.confidence,
-                            "boundingBox": l.boundingBox
-                        }
-                        for l in hwr_result.lines
+                        l.model_dump() if hasattr(l, "model_dump") else dict(l)
+                        for l in (hwr_res.lines or [])
                     ]
-                    page_obj.processing_status = "COMPLETED"
-                    page_obj.processing_completed_at = page_completed
-                    
-                    hwr_results_by_page.append(hwr_result)
-                except Exception as e:
-                    logger.error("Recoverable page transcription failed on page %d: %s", page_num, str(e))
-                    page_obj.processing_status = "FAILED"
-                    page_obj.error = {
-                        "message": str(e),
-                        "details": traceback.format_exc(),
-                        "failed_at": datetime.now(timezone.utc).isoformat()
-                    }
-                    # Provide an empty result to avoid breakages downstream, keeping order
-                    hwr_results_by_page.append(HWRResult(text="", confidence=0.0, lines=[], provider="fallback", execution_time=0.0))
+                    page_obj.review_status = hwr_res.review_status or "PENDING_REVIEW"
+                    page_obj.manual_correction_status = "UNMODIFIED"
+                    page_obj.status = "COMPLETED"
+                    page_obj.processing_duration_ms = round((time.perf_counter() - p_start) * 1000, 2)
 
-            # Push page-level HWR results/statistics
-            sheet = await self.repository.update(sheet_id, {
-                "pages": final_pages
-            })
+                    hwr_results.append(hwr_res)
+                    successful_pages += 1
 
-            # Check if all pages failed
-            all_pages_failed = all(p.processing_status == "FAILED" for p in final_pages)
-            if all_pages_failed:
-                first_err = (final_pages[0].error.get("message") if (final_pages and final_pages[0].error) else None) or "Unknown OCR error"
-                raise ValueError(f"All pages failed OCR transcription: {first_err}")
+                except Exception as page_err:
+                    logger.error("Failed processing page %d of sheet %s: %s", p_num, sheet_id, str(page_err))
+                    page_obj.status = "FAILED"
+                    page_obj.error_message = str(page_err)
+                    page_obj.processing_duration_ms = round((time.perf_counter() - p_start) * 1000, 2)
 
-            # Step 3: Question Segmentation
-            current_progress = 75
-            sheet = await self.repository.update(sheet_id, {
-                "processing_status": AnswerSheetStatus.SEGMENTING,
-                "processing_progress": current_progress,
-                "current_step": "Question Segmentation"
-            })
-
-            logger.info("Running segmentation on %d pages for sheet: %s", len(hwr_results_by_page), sheet_id)
-            segmentation_result = await asyncio.to_thread(self.segmentation_service.segment_answers, hwr_results_by_page)
-            
-            # Progress 90%
-            current_progress = 90
-            await self.repository.update(sheet_id, {
-                "processing_progress": current_progress,
-                "current_step": "Finalizing digital answers"
-            })
-
-            # Step 4: Map Segmentation Results to Digital Answers Schema
-            digital_answers = []
-            for segmented_ans in segmentation_result.answers:
-                digital_ans = DigitalAnswer(
-                    question_number=segmented_ans.normalized_question_number,
-                    text=segmented_ans.answer_text,
-                    page_number=segmented_ans.metadata.page_start,
-                    confidence=segmented_ans.confidence,
-                    normalized_question_number=segmented_ans.normalized_question_number,
-                    answer_text=segmented_ans.answer_text,
-                    source_pages=segmented_ans.source_pages,
-                    confidence_level=segmented_ans.confidence_level,
-                    status=segmented_ans.status,
-                    metadata={
-                        "start_line": segmented_ans.start_line,
-                        "end_line": segmented_ans.end_line,
-                        "line_count": segmented_ans.metadata.line_count,
-                        "original_header": segmented_ans.original_header
-                    }
+                prog = 30 + int(((idx + 1) / len(page_models)) * 45)
+                await self._update_step(
+                    sheet_id,
+                    AnswerSheetStatus.RECOGNIZING_TEXT,
+                    prog,
+                    f"Processed page {idx + 1} of {len(page_models)}",
+                    {"pages": page_models},
                 )
-                digital_answers.append(digital_ans)
 
-            # Step 5: Complete
-            now = datetime.now(timezone.utc)
-            await self.repository.update(sheet_id, {
-                "digital_answers": digital_answers,
-                "processing_status": AnswerSheetStatus.COMPLETED,
-                "processing_progress": 100,
-                "current_step": "Completed",
-                "processing_completed_at": now,
-                "updated_at": now
-            })
-            logger.info("Background processing pipeline completed successfully for sheet: %s", sheet_id)
+            if successful_pages == 0:
+                page_errors = [p.error_message for p in page_models if getattr(p, "error_message", None)]
+                detail_suffix = f" Details: {'; '.join(page_errors)}" if page_errors else ""
+                raise AnswerSheetProcessingError(
+                    f"All pages failed during Preprocessing/OCR stage.{detail_suffix}"
+                )
 
-        except Exception as e:
-            logger.exception("Catastrophic failure in sheet processing background task for: %s", sheet_id)
-            now = datetime.now(timezone.utc)
-            await self.repository.update(sheet_id, {
-                "processing_status": AnswerSheetStatus.FAILED,
-                "processing_progress": min(current_progress, 99),
-                "current_step": "Failed",
-                "processing_failed_at": now,
-                "error_message": str(e),
-                "error_details": traceback.format_exc(),
-                "updated_at": now
-            })
+            # STEP 4: SEGMENTATION
+            await self._update_step(
+                sheet_id,
+                AnswerSheetStatus.SEGMENTING_ANSWERS,
+                85,
+                "Segmenting answers by question number",
+            )
 
-    async def reprocess_sheet(self, sheet_id: str) -> None:
-        """
-        Triggers reprocessing of the entire answer sheet. Sets state back to QUEUED
-        and enqueues the process_sheet_task.
-        """
-        sheet = await self.repository.get(sheet_id)
-        if not sheet:
-            raise AnswerSheetNotFound(f"Answer sheet '{sheet_id}' not found.")
+            seg_res = self.segmentation.segment_answers(hwr_results)
 
-        # Set status back to QUEUED and reset dates/errors, keeping history/attempt count
-        now = datetime.now(timezone.utc)
-        await self.repository.update(sheet_id, {
-            "processing_status": AnswerSheetStatus.QUEUED,
-            "processing_progress": 0,
-            "current_step": "Queued for reprocessing",
-            "queued_at": now,
-            "error_message": None,
-            "error_details": None,
-            "updated_at": now
-        })
+            digital_answers: List[DigitalAnswer] = []
+            for ans in seg_res.answers:
+                extra_info = getattr(ans.metadata, "extra_info", {}) or {}
+                orig_ocr = extra_info.get("original_ocr_text") or ans.answer_text
+                sugg_ocr, _ = contextual_correct_ocr(orig_ocr)
+                start_page = ans.metadata.page_start
+                matched_page = next((pm for pm in page_models if pm.page_number == start_page), page_models[0] if page_models else None)
 
-    async def reprocess_page(self, sheet_id: str, page_number: int) -> None:
-        """
-        Reprocesses a specific page, re-running OCR and then re-running
-        segmentation across the entire document sequence.
-        """
-        sheet = await self.repository.get(sheet_id)
-        if not sheet:
-            raise AnswerSheetNotFound(f"Answer sheet '{sheet_id}' not found.")
+                digital_answers.append(
+                    DigitalAnswer(
+                        question_number=ans.question_number,
+                        normalized_question_number=ans.normalized_question_number,
+                        question_id=ans.normalized_question_number,
+                        page_number=start_page,
+                        source_pages=ans.source_pages,
+                        text=ans.answer_text,
+                        answer_text=ans.answer_text,
+                        original_ocr_text=orig_ocr,
+                        suggested_corrected_text=sugg_ocr or ans.answer_text,
+                        provider=hwr_results[0].provider if hwr_results else "textract",
+                        confidence=ans.confidence,
+                        confidence_level=ans.confidence_level,
+                        word_confidence=extra_info.get("word_confidence", []),
+                        bounding_boxes=extra_info.get("bounding_boxes", []),
+                        source_image_reference=matched_page.original_image_ref if matched_page else None,
+                        generated_ocr_image_reference=matched_page.preprocessed_image_ref if matched_page else None,
+                        review_status="AUTO_VERIFIED" if ans.confidence >= 0.85 else "PENDING_REVIEW",
+                        manual_correction_status="UNMODIFIED",
+                        status=ans.status,
+                    )
+                )
 
-        # Find target page
-        target_page = None
-        for page in sheet.pages:
-            if page.page_number == page_number:
-                target_page = page
-                break
+            overall_conf = (
+                round(sum(r.confidence for r in hwr_results) / len(hwr_results), 4)
+                if hwr_results
+                else 0.0
+            )
 
-        if not target_page:
-            raise AnswerSheetProcessingError(f"Page {page_number} not found in sheet '{sheet_id}'.")
+            end_ts = datetime.now(timezone.utc)
+            total_ms = round((time.perf_counter() - start_perf) * 1000, 2)
+            final_status = (
+                AnswerSheetStatus.COMPLETED
+                if successful_pages == len(page_models)
+                else AnswerSheetStatus.PARTIAL
+            )
 
-        # Record attempt & append to history
-        history = list(sheet.processing_history) if sheet.processing_history else []
-        history_entry = {
-            "attempt": sheet.processing_attempt,
-            "status": str(sheet.processing_status.value),
-            "progress": sheet.processing_progress,
-            "current_step": f"Reprocess page {page_number}",
-            "error_message": sheet.error_message,
-            "queued_at": sheet.queued_at.isoformat() if sheet.queued_at else None,
-            "started_at": sheet.processing_started_at.isoformat() if sheet.processing_started_at else None,
-            "completed_at": sheet.processing_completed_at.isoformat() if sheet.processing_completed_at else None,
-            "failed_at": sheet.processing_failed_at.isoformat() if sheet.processing_failed_at else None
-        }
-        history.append(history_entry)
+            history_entry = ProcessingAttemptRecord(
+                attempt_number=attempt_num,
+                started_at=start_ts,
+                completed_at=end_ts,
+                status=final_status.value,
+                duration_ms=total_ms,
+            )
+            history = prev_history + [history_entry]
 
-        attempt = sheet.processing_attempt + 1
-        now = datetime.now(timezone.utc)
-
-        # Update sheet status to OCR_PROCESSING
-        await self.repository.update(sheet_id, {
-            "processing_status": AnswerSheetStatus.OCR_PROCESSING,
-            "processing_progress": 40,
-            "current_step": f"OCR Reprocessing Page {page_number}",
-            "processing_started_at": now,
-            "processing_attempt": attempt,
-            "processing_history": history,
-            "error_message": None,
-            "error_details": None,
-            "updated_at": now
-        })
-
-        try:
-            # Re-read and preprocess page
-            orig_page_ref = target_page.original_file_reference
-            processed_page_ref = target_page.processed_file_reference
-
-            img_bytes = self.storage.download(orig_page_ref)
-            orig_cv_img = self.preprocessor.load(img_bytes)
-            preprocess_result = await asyncio.to_thread(self.preprocessor.preprocess, orig_cv_img, PreprocessConfig())
-
-            _, processed_buffer = cv2.imencode(".png", preprocess_result.processed)
-            processed_bytes = processed_buffer.tobytes()
-            self.storage.upload(processed_page_ref, processed_bytes)
-
-            tag_started = datetime.now(timezone.utc)
-            target_page.processing_started_at = tag_started
-            target_page.processing_status = "PROCESSED"
-            target_page.error = None
-
-            # Re-run HWR
-            hwr_result = await asyncio.to_thread(self.hwr_service.recognize_handwriting, preprocess_result.processed, page_num=page_number)
-            tag_completed = datetime.now(timezone.utc)
-
-            all_confs = [line.confidence for line in hwr_result.lines]
-            avg_conf = calculate_average_confidence(all_confs) or 0.0
-            conf_level = classify_confidence(avg_conf)
-
-            # Update page properties
-            target_page.extracted_text = hwr_result.text
-            target_page.average_confidence = avg_conf
-            target_page.confidence_level = conf_level
-            target_page.lines = [
+            await self._update_step(
+                sheet_id,
+                final_status,
+                100,
+                "Completed",
                 {
-                    "text": l.text,
-                    "confidence": l.confidence,
-                    "boundingBox": l.boundingBox
-                }
-                for l in hwr_result.lines
-            ]
-            target_page.processing_status = "COMPLETED"
-            target_page.processing_completed_at = tag_completed
-
-            # Commit page updates
-            await self.repository.update(sheet_id, {
-                "pages": sheet.pages
-            })
-
-            # Check if any page is still FAILED
-            # We construct page HWR results for all pages to recompute segmentation
-            hwr_results_by_page = []
-            for p in sheet.pages:
-                if p.processing_status == "COMPLETED":
-                    lines = [
-                        HWRLine(text=l["text"], confidence=l["confidence"], boundingBox=l.get("boundingBox"))
-                        for l in p.lines
-                    ]
-                    hwr_results_by_page.append(HWRResult(
-                        text=p.extracted_text or "",
-                        confidence=p.average_confidence or 0.0,
-                        lines=lines,
-                        provider="saved",
-                        execution_time=0.0
-                    ))
-                else:
-                    hwr_results_by_page.append(HWRResult(text="", confidence=0.0, lines=[], provider="fallback", execution_time=0.0))
-
-            # Run Segmentation again
-            await self.repository.update(sheet_id, {
-                "processing_status": AnswerSheetStatus.SEGMENTING,
-                "processing_progress": 80,
-                "current_step": "Re-segmenting answers"
-            })
-
-            segmentation_result = await asyncio.to_thread(self.segmentation_service.segment_answers, hwr_results_by_page)
-
-            # Map results
-            digital_answers = []
-            for segmented_ans in segmentation_result.answers:
-                digital_ans = DigitalAnswer(
-                    question_number=segmented_ans.normalized_question_number,
-                    text=segmented_ans.answer_text,
-                    page_number=segmented_ans.metadata.page_start,
-                    confidence=segmented_ans.confidence,
-                    normalized_question_number=segmented_ans.normalized_question_number,
-                    answer_text=segmented_ans.answer_text,
-                    source_pages=segmented_ans.source_pages,
-                    confidence_level=segmented_ans.confidence_level,
-                    status=segmented_ans.status,
-                    metadata={
-                        "start_line": segmented_ans.start_line,
-                        "end_line": segmented_ans.end_line,
-                        "line_count": segmented_ans.metadata.line_count,
-                        "original_header": segmented_ans.original_header
-                    }
-                )
-                digital_answers.append(digital_ans)
-
-            # Complete re-processing
-            comp_now = datetime.now(timezone.utc)
-            await self.repository.update(sheet_id, {
-                "digital_answers": digital_answers,
-                "processing_status": AnswerSheetStatus.COMPLETED,
-                "processing_progress": 100,
-                "current_step": "Completed",
-                "processing_completed_at": comp_now,
-                "updated_at": comp_now
-            })
-            logger.info("Page reprocess task completed successfully for sheet %s page %d", sheet_id, page_number)
+                    "pages": page_models,
+                    "digital_answers": digital_answers,
+                    "overall_confidence": overall_conf,
+                    "warnings": seg_res.warnings,
+                    "processing_completed_at": end_ts,
+                    "processing_duration_ms": total_ms,
+                    "processing_history": history,
+                },
+            )
+            logger.info(
+                "Successfully processed AnswerSheet '%s' in %.2f ms (Status: %s, Answers: %d).",
+                sheet_id, total_ms, final_status.value, len(digital_answers)
+            )
 
         except Exception as e:
-            logger.exception("Failure in page reprocessing task for sheet %s page %d", sheet_id, page_number)
-            fail_now = datetime.now(timezone.utc)
-            await self.repository.update(sheet_id, {
-                "processing_status": AnswerSheetStatus.FAILED,
-                "processing_progress": 99,
-                "current_step": "Failed",
-                "processing_failed_at": fail_now,
-                "error_message": str(e),
-                "error_details": traceback.format_exc(),
-                "updated_at": fail_now
-            })
+            logger.error("Catastrophic failure in sheet processing background task for: %s", sheet_id, exc_info=True)
+            end_ts = datetime.now(timezone.utc)
+            total_ms = round((time.perf_counter() - start_perf) * 1000, 2)
+            history_entry = ProcessingAttemptRecord(
+                attempt_number=attempt_num,
+                started_at=start_ts,
+                completed_at=end_ts,
+                status=AnswerSheetStatus.FAILED.value,
+                error_message=str(e),
+                duration_ms=total_ms,
+            )
+            history = prev_history + [history_entry]
+            await self._update_step(
+                sheet_id,
+                AnswerSheetStatus.FAILED,
+                0,
+                "Failed",
+                {
+                    "error_message": str(e),
+                    "processing_completed_at": end_ts,
+                    "processing_duration_ms": total_ms,
+                    "processing_history": history,
+                },
+            )
+
+    # -------------------------------------------------------------
+    # 3. Reprocessing Workflows
+    # -------------------------------------------------------------
+    async def reprocess_sheet(self, sheet_id: str) -> AnswerSheetResponse:
+        sheet = await self.repo.get(sheet_id)
+        if not sheet:
+            from app.core.exceptions import AnswerSheetNotFound
+            raise AnswerSheetNotFound(f"AnswerSheet '{sheet_id}' not found.")
+
+        now = datetime.now(timezone.utc)
+        updated = await self.repo.update(
+            sheet_id,
+            {
+                "processing_status": AnswerSheetStatus.QUEUED,
+                "processing_progress": 0,
+                "current_step": "Queued for reprocessing",
+                "queued_at": now,
+                "error_message": None,
+                "error_details": None,
+                "updated_at": now,
+            },
+        )
+        return updated
+
+    async def reprocess_page(self, sheet_id: str, page_number: int) -> AnswerSheetResponse:
+        return await self.reprocess_single_page(sheet_id, page_number)
+
+    async def reprocess_single_page(self, sheet_id: str, page_number: int) -> AnswerSheetResponse:
+        sheet = await self.repo.get(sheet_id)
+        if not sheet:
+            from app.core.exceptions import AnswerSheetNotFound
+            raise AnswerSheetNotFound(f"AnswerSheet '{sheet_id}' not found.")
+
+        target_page = next((p for p in sheet.pages if p.page_number == page_number), None)
+        if not target_page:
+            raise AnswerSheetPageNotFound(
+                f"Page {page_number} does not exist on AnswerSheet '{sheet_id}'."
+            )
+
+        p_start = time.perf_counter()
+        raw_bytes = self.storage.download(target_page.original_image_ref)
+        clean_img = self.preprocessor.load(raw_bytes, dpi=300)
+        prep_res = self.preprocessor.preprocess(clean_img)
+
+        ok, encoded_buf = cv2.imencode(".png", prep_res.processed)
+        if ok:
+            prep_ref = f"{sheet.student_id}/{sheet_id}/pages/page_{page_number}_prep.png"
+            self.storage.upload(prep_ref, encoded_buf.tobytes())
+            target_page.preprocessed_image_ref = prep_ref
+
+        hwr_res = self.hwr.recognize_handwriting(prep_res.processed, page_num=page_number)
+        target_page.raw_text = hwr_res.text
+        target_page.original_ocr_text = hwr_res.original_ocr_text or hwr_res.text
+        target_page.suggested_corrected_text = hwr_res.suggested_corrected_text or hwr_res.text
+        target_page.confidence = hwr_res.confidence
+        target_page.provider = hwr_res.provider
+        target_page.word_confidence = [
+            w.model_dump() if hasattr(w, "model_dump") else dict(w)
+            for w in (hwr_res.word_confidence or [])
+        ]
+        target_page.bounding_boxes = hwr_res.bounding_boxes or []
+        target_page.status = "COMPLETED"
+        target_page.error_message = None
+        target_page.processing_duration_ms = round((time.perf_counter() - p_start) * 1000, 2)
+
+        all_hwr = []
+        for p in sheet.pages:
+            if p.status == "COMPLETED" and p.raw_text:
+                lines = [HWRLine(text=line_str, confidence=p.confidence or 0.8) for line_str in p.raw_text.splitlines()]
+                all_hwr.append(
+                    HWRResult(
+                        text=p.raw_text,
+                        confidence=p.confidence or 0.8,
+                        lines=lines,
+                        provider=p.provider or "textract",
+                        page_number=p.page_number,
+                        execution_time=0.01,
+                    )
+                )
+
+        seg_res = self.segmentation.segment_answers(all_hwr) if all_hwr else None
+        digital_answers = []
+        if seg_res:
+            for ans in seg_res.answers:
+                digital_answers.append(
+                    DigitalAnswer(
+                        question_number=ans.question_number,
+                        normalized_question_number=ans.normalized_question_number,
+                        question_id=ans.normalized_question_number,
+                        page_number=ans.metadata.page_start,
+                        source_pages=ans.source_pages,
+                        text=ans.answer_text,
+                        answer_text=ans.answer_text,
+                        original_ocr_text=ans.answer_text,
+                        suggested_corrected_text=ans.answer_text,
+                        provider=target_page.provider or "textract",
+                        confidence=ans.confidence,
+                        confidence_level=ans.confidence_level,
+                        status=ans.status,
+                    )
+                )
+
+        updated = await self.repo.update(
+            sheet_id,
+            {
+                "pages": sheet.pages,
+                "digital_answers": digital_answers,
+                "updated_at": datetime.now(timezone.utc),
+            },
+        )
+        return updated

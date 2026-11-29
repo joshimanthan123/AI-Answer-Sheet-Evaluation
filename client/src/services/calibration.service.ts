@@ -96,48 +96,56 @@ export interface ReviewHistoryItem {
 
 class CalibrationService {
   async getSummary(params?: Record<string, any>): Promise<CalibrationSummary> {
-    const response = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.SUMMARY, { params });
-    return response.data.data;
+    const response: any = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.SUMMARY, { params });
+    return response?.data?.data ?? response?.data ?? response;
   }
 
   async getByQuestion(params?: Record<string, any>): Promise<{ hasData: boolean; message?: string; questions: QuestionCalibrationItem[] }> {
-    const response = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.BY_QUESTION, { params });
-    return response.data.data;
+    const response: any = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.BY_QUESTION, { params });
+    return response?.data?.data ?? response?.data ?? response;
   }
 
   async getByConfidence(params?: Record<string, any>): Promise<{ hasData: boolean; message?: string; ranges: ConfidenceVsCorrectionItem[] }> {
-    const response = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.BY_CONFIDENCE, { params });
-    return response.data.data;
+    const response: any = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.BY_CONFIDENCE, { params });
+    return response?.data?.data ?? response?.data ?? response;
   }
 
   async getReferenceImpact(params?: Record<string, any>): Promise<ReferenceEffectAnalysis> {
-    const response = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.REFERENCE_IMPACT, { params });
-    return response.data.data;
+    const response: any = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.REFERENCE_IMPACT, { params });
+    return response?.data?.data ?? response?.data ?? response;
   }
 
   async getInsights(params?: Record<string, any>): Promise<CalibrationInsights> {
-    const response = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.INSIGHTS, { params });
-    return response.data.data;
+    const response: any = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.INSIGHTS, { params });
+    return response?.data?.data ?? response?.data ?? response;
   }
 
   async getLearningFeedback(params?: Record<string, any>): Promise<{ items: LearningFeedbackItem[]; total: number; page: number; totalPages: number }> {
-    const response = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.FEEDBACK, { params });
+    const response: any = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.FEEDBACK, { params });
+    const rawItems = Array.isArray(response?.data)
+      ? response.data
+      : Array.isArray(response?.data?.data)
+        ? response.data.data
+        : Array.isArray(response?.data?.items)
+          ? response.data.items
+          : [];
+    const meta = response?.meta || response?.pagination || response?.data?.pagination || {};
     return {
-      items: response.data.data || [],
-      total: response.data.pagination?.total || 0,
-      page: response.data.pagination?.page || 1,
-      totalPages: response.data.pagination?.totalPages || 1,
+      items: rawItems,
+      total: meta.total ?? rawItems.length,
+      page: meta.page ?? 1,
+      totalPages: meta.totalPages ?? 1,
     };
   }
 
   async updateLearningApproval(id: string, approvedForLearning: boolean): Promise<LearningFeedbackItem> {
-    const response = await axiosInstance.put(API_ENDPOINTS.CALIBRATION.APPROVAL(id), { approvedForLearning });
-    return response.data.data;
+    const response: any = await axiosInstance.put(API_ENDPOINTS.CALIBRATION.APPROVAL(id), { approvedForLearning });
+    return response?.data?.data ?? response?.data ?? response;
   }
 
   async getReviewHistory(evaluationId: string): Promise<ReviewHistoryItem> {
-    const response = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.REVIEW_HISTORY(evaluationId));
-    return response.data.data;
+    const response: any = await axiosInstance.get(API_ENDPOINTS.CALIBRATION.REVIEW_HISTORY(evaluationId));
+    return response?.data?.data ?? response?.data ?? response;
   }
 }
 

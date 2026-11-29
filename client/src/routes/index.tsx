@@ -40,7 +40,6 @@ import FacultyQuestionBank from '../pages/Faculty/QuestionBank';
 import FacultyModelAnswers from '../pages/Faculty/ModelAnswers';
 import FacultyUploadAnswerKey from '../pages/Faculty/UploadAnswerKey';
 import FacultyEvaluationQueue from '../pages/Faculty/EvaluationQueue';
-import FacultyPending from '../pages/Faculty/Pending';
 import FacultyManualEvaluation from '../pages/Faculty/ManualEvaluation';
 import FacultyStudents from '../pages/Faculty/Students';
 import FacultyReports from '../pages/Faculty/Reports';
@@ -48,7 +47,6 @@ import FacultySettings from '../pages/Faculty/Settings';
 import FacultySubjects from '../pages/Faculty/Subjects';
 import AnswerSheets from '../pages/Faculty/AnswerSheets';
 import FacultyAnswerSheetViewerPage from '../pages/Faculty/AnswerSheetViewerPage';
-import FacultyHistoricalReferences from '../pages/Faculty/HistoricalReferencesPage';
 import ResultsDashboard from '../pages/Faculty/ResultsDashboard';
 import IndividualResult from '../pages/Faculty/IndividualResult';
 import AIEvaluationReviewDashboard from '../pages/Faculty/AIEvaluationReviewDashboard';
@@ -122,15 +120,15 @@ export const AppRoutes: React.FC = () => {
           <Route path="upload-answer-key" element={<FacultyUploadAnswerKey />} />
           <Route path="evaluations" element={<AIEvaluationReviewDashboard />} />
           <Route path="evaluation-queue" element={<FacultyEvaluationQueue />} />
-          <Route path="review-evaluations" element={<FacultyPending />} />
+          <Route path="review-evaluations" element={<Navigate to="/faculty/evaluations?view=pending" replace />} />
 
-          <Route path="historical-references" element={<FacultyHistoricalReferences />} />
-          <Route path="reference-answers" element={<ReferenceAnswersPage />} />
+          <Route path="historical-references" element={<ReferenceAnswersPage initialTab="historical" />} />
+          <Route path="reference-answers" element={<ReferenceAnswersPage initialTab="uploaded" />} />
           <Route path="pending/:id" element={<FacultyManualEvaluation />} />
           <Route path="students" element={<FacultyStudents />} />
           <Route path="reports" element={<FacultyReports />} />
-          <Route path="analytics" element={<AnalyticsDashboard />} />
-          <Route path="advanced-analytics" element={<AdvancedAnalyticsDashboard />} />
+          <Route path="analytics" element={<AnalyticsDashboard initialMode="exam" />} />
+          <Route path="advanced-analytics" element={<AnalyticsDashboard initialMode="advanced" />} />
           <Route path="calibration" element={<CalibrationDashboard />} />
           <Route path="ai-improvement" element={<AIImprovementDashboard />} />
           <Route path="feedback" element={<AIImprovementDashboard />} />
@@ -148,7 +146,7 @@ export const AppRoutes: React.FC = () => {
           <Route path="ai-config" element={<AdminAIConfig />} />
           <Route path="ai-improvement" element={<AIImprovementDashboard />} />
           <Route path="feedback" element={<AIImprovementDashboard />} />
-          <Route path="analytics" element={<AnalyticsDashboard />} />
+          <Route path="analytics" element={<AnalyticsDashboard initialMode="exam" hideModeToggle />} />
           <Route path="advanced-analytics" element={<AdvancedAnalyticsDashboard />} />
           <Route path="calibration" element={<CalibrationDashboard />} />
           <Route path="system-intelligence" element={<SystemIntelligence />} />

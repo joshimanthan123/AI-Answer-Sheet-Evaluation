@@ -184,14 +184,14 @@ class AnswerSheetService:
                         raise ValueError("PDF content holds no pages.")
                     for page_num in range(page_count):
                         page = pdf_doc.load_page(page_num)
-                        pix = page.get_pixmap(dpi=150)
+                        pix = page.get_pixmap(dpi=300)
                         png_bytes = pix.tobytes("png")
                         
                         pdf_raw = page.get_text() or ""
                         # Keep raw text if it contains legible text content
                         clean_raw = pdf_raw.strip() if any(c.isalnum() for c in pdf_raw) else ""
                         
-                        orig_cv_img = self.preprocessor.load(png_bytes)
+                        orig_cv_img = self.preprocessor.load(png_bytes, dpi=300)
                         if orig_cv_img is None:
                             raise ValueError(f"Failed to load PDF page {page_num + 1} as OpenCV image.")
                         h, w = orig_cv_img.shape[:2]
@@ -201,7 +201,7 @@ class AnswerSheetService:
                     raise AnswerSheetProcessingError(f"PDF extraction failed: {str(e)}")
             else:
                 try:
-                    orig_cv_img = self.preprocessor.load(content)
+                    orig_cv_img = self.preprocessor.load(content, dpi=300)
                     if orig_cv_img is None:
                         raise ValueError("Failed to parse image bytes.")
                     h, w = orig_cv_img.shape[:2]
@@ -235,7 +235,7 @@ class AnswerSheetService:
                 self.storage.upload(orig_page_ref, img_bytes)
 
                 # Preprocess image copy
-                orig_cv_img = self.preprocessor.load(img_bytes)
+                orig_cv_img = self.preprocessor.load(img_bytes, dpi=300)
                 preprocess_result = self.preprocessor.preprocess(orig_cv_img, PreprocessConfig())
 
                 _, processed_buffer = cv2.imencode(".png", preprocess_result.processed)
@@ -243,18 +243,7 @@ class AnswerSheetService:
 
                 self.storage.upload(processed_page_ref, processed_bytes)
 
-                page_obj = AnswerSheetPage(
-                    page_number=page_num,
-                    original_file_reference=orig_page_ref,
-                    processed_file_reference=processed_page_ref,
-                    width=w,
-                    height=h,
-                    processing_status="PROCESSED",
-                    extracted_text=raw_text if raw_text else None
-                )
-                final_pages.append(page_obj)
-
-                # Run HWR recognition on orig_cv_img (original page image) for optimal OCR/HWR accuracy
+                # Run HWR recognition
                 hwr_result = self.hwr_service.recognize_handwriting(orig_cv_img, page_num=page_num, raw_text=raw_text)
                 logger.info(
                     "AnswerSheet %s. Page %d: HWR recognized lines count = %d",
@@ -262,6 +251,29 @@ class AnswerSheetService:
                     page_num,
                     len(hwr_result.lines)
                 )
+
+                page_obj = AnswerSheetPage(
+                    page_number=page_num,
+                    original_image_ref=orig_page_ref,
+                    preprocessed_image_ref=processed_page_ref,
+                    original_file_reference=orig_page_ref,
+                    processed_file_reference=processed_page_ref,
+                    width=w,
+                    height=h,
+                    processing_status="PROCESSED",
+                    extracted_text=hwr_result.text or (raw_text if raw_text else None),
+                    raw_text=hwr_result.text,
+                    original_ocr_text=getattr(hwr_result, "original_ocr_text", hwr_result.text),
+                    suggested_corrected_text=getattr(hwr_result, "suggested_corrected_text", hwr_result.text),
+                    confidence=hwr_result.confidence,
+                    provider=hwr_result.provider,
+                    word_confidence=[
+                        w_item.model_dump() if hasattr(w_item, "model_dump") else dict(w_item)
+                        for w_item in (getattr(hwr_result, "word_confidence", None) or [])
+                    ],
+                    bounding_boxes=getattr(hwr_result, "bounding_boxes", None) or [],
+                )
+                final_pages.append(page_obj)
                 hwr_results_by_page.append((page_num, hwr_result))
 
             await self.repository.update(sheet_id, {
@@ -286,13 +298,20 @@ class AnswerSheetService:
             digital_answers = []
             for segmented_ans in segmentation_result.answers:
                 page_start = segmented_ans.metadata.page_start
+                extra_info = getattr(segmented_ans.metadata, "extra_info", {}) or {}
                 digital_ans = DigitalAnswer(
                     question_number=segmented_ans.normalized_question_number,
                     normalized_question_number=segmented_ans.normalized_question_number,
+                    question_id=segmented_ans.normalized_question_number,
                     text=segmented_ans.answer_text,
                     answer_text=segmented_ans.answer_text,
+                    original_ocr_text=extra_info.get("original_ocr_text") or segmented_ans.answer_text,
+                    suggested_corrected_text=segmented_ans.answer_text,
+                    provider=hwr_results_by_page[0][1].provider if hwr_results_by_page else "textract",
                     page_number=page_start,
                     confidence=segmented_ans.confidence,
+                    word_confidence=extra_info.get("word_confidence", []),
+                    bounding_boxes=extra_info.get("bounding_boxes", []),
                     source_pages=segmented_ans.source_pages,
                     confidence_level=segmented_ans.confidence_level,
                     status=segmented_ans.status
@@ -346,21 +365,44 @@ class AnswerSheetService:
         self.storage.delete(orig_upload_ref)
 
         for page in sheet.pages:
-            self.storage.delete(page.original_file_reference)
-            self.storage.delete(page.processed_file_reference)
+            orig_ref = getattr(page, "original_file_reference", None) or getattr(page, "original_image_ref", None)
+            proc_ref = getattr(page, "processed_file_reference", None) or getattr(page, "preprocessed_image_ref", None)
+            if orig_ref:
+                self.storage.delete(orig_ref)
+            if proc_ref and proc_ref != orig_ref:
+                self.storage.delete(proc_ref)
 
         return await self.repository.delete(sheet_id)
 
     def get_page_file(self, sheet: AnswerSheetResponse, page_number: int, type_str: str) -> bytes:
-        """Downloads page binary image from storage."""
+        """Downloads page binary image from storage, with fallback to original uploaded source."""
         target_page = None
         for page in sheet.pages:
             if page.page_number == page_number:
                 target_page = page
                 break
-        
-        if not target_page:
+
+        ref = None
+        if target_page:
+            if type_str == "original":
+                ref = (
+                    getattr(target_page, "original_file_reference", None)
+                    or getattr(target_page, "original_image_ref", None)
+                )
+            else:
+                ref = (
+                    getattr(target_page, "processed_file_reference", None)
+                    or getattr(target_page, "preprocessed_image_ref", None)
+                    or getattr(target_page, "original_file_reference", None)
+                    or getattr(target_page, "original_image_ref", None)
+                )
+
+        if not ref and page_number == 1 and getattr(sheet, "original_filename", None):
+            ext = os.path.splitext(sheet.original_filename)[1].lower()
+            if ext in (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"):
+                ref = f"{sheet.student_id}/{sheet.id}/original/source{ext}"
+
+        if not ref:
             raise AnswerSheetPageNotFound(f"Page {page_number} not found in sheet {sheet.id}.")
-        
-        ref = target_page.original_file_reference if type_str == "original" else target_page.processed_file_reference
+
         return self.storage.download(ref)

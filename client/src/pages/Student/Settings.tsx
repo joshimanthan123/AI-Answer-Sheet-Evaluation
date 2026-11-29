@@ -11,18 +11,53 @@ export const StudentSettings: React.FC = () => {
   const { addToast } = useNotifications();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const prefsStorageKey = `gradeai_student_prefs_${user?.id || 'default'}`;
+
   const [name, setName] = useState(user?.name || '');
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string>('');
-  const [emailAlerts, setEmailAlerts] = useState(true);
-  const [pushAlerts, setPushAlerts] = useState(false);
+  const [emailAlerts, setEmailAlerts] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(prefsStorageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return typeof parsed.emailAlerts === 'boolean' ? parsed.emailAlerts : true;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return true;
+  });
+  const [pushAlerts, setPushAlerts] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(prefsStorageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return typeof parsed.pushAlerts === 'boolean' ? parsed.pushAlerts : false;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return false;
+  });
   const [saving, setSaving] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Sync local states if user data retrieves asynchronously
   useEffect(() => {
     if (user) {
       setName(user.name || '');
       setPhotoPreview(user.profilePhoto || user.avatar || '');
+      try {
+        const saved = localStorage.getItem(`gradeai_student_prefs_${user.id || 'default'}`);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (typeof parsed.emailAlerts === 'boolean') setEmailAlerts(parsed.emailAlerts);
+          if (typeof parsed.pushAlerts === 'boolean') setPushAlerts(parsed.pushAlerts);
+        }
+      } catch {
+        // ignore storage errors
+      }
     }
   }, [user]);
 
@@ -43,32 +78,62 @@ export const StudentSettings: React.FC = () => {
     if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) {
       return url;
     }
-    const host = import.meta.env.VITE_API_URL ? import.meta.env.VITE_API_URL.replace('/api', '') : 'http://localhost:5000';
-    return `${host}${url}`;
+    const apiBase = import.meta.env.VITE_API_URL;
+    if (apiBase && apiBase.startsWith('http')) {
+      return `${apiBase.replace('/api', '')}${url}`;
+    }
+    return url;
   };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setStatusMessage(null);
+
+    const trimmedName = (name || '').trim();
+    if (!trimmedName || trimmedName.length < 2) {
+      const msg = 'Full Name must be at least 2 characters long.';
+      setStatusMessage({ type: 'error', text: msg });
+      addToast(msg, 'error');
+      return;
+    }
+
     setSaving(true);
     try {
-      let payload: FormData | { name: string } = { name };
+      let payload: FormData | { name: string } = { name: trimmedName };
       if (photoFile) {
         const formData = new FormData();
-        formData.append('name', name);
+        formData.append('name', trimmedName);
         formData.append('profilePhoto', photoFile);
         payload = formData;
       }
-      
+
       await updateProfile(payload);
-      addToast('Profile configuration preferences saved successfully.', 'success');
-      setPhotoFile(null); // Clear pending upload state
+
+      try {
+        localStorage.setItem(
+          prefsStorageKey,
+          JSON.stringify({ emailAlerts, pushAlerts, updatedAt: new Date().toISOString() })
+        );
+      } catch {
+        // ignore storage write failures
+      }
+
+      setName(trimmedName);
+      setPhotoFile(null);
+      const successMsg = 'Profile configuration preferences saved successfully.';
+      setStatusMessage({ type: 'success', text: successMsg });
+      addToast(successMsg, 'success');
     } catch (err: any) {
       console.error(err);
-      addToast(err?.message || 'Failed to update profile settings.', 'error');
+      const errMsg = err?.message || 'Failed to update profile settings.';
+      setStatusMessage({ type: 'error', text: errMsg });
+      addToast(errMsg, 'error');
     } finally {
       setSaving(false);
     }
   };
+
+  const avatarInitial = ((name || '').trim() || user?.name || 'S').charAt(0).toUpperCase();
 
   return (
     <div className="max-w-2xl mx-auto flex flex-col gap-8 text-left animate-fade-in">
@@ -76,6 +141,31 @@ export const StudentSettings: React.FC = () => {
         <h2 className="text-2xl font-black text-on-surface font-display">Profile & Platform Settings</h2>
         <p className="text-sm text-on-surface-variant mt-1 font-semibold">Manage system configuration, notifications alerts, and screen modes.</p>
       </div>
+
+      {statusMessage && (
+        <div
+          role="status"
+          className={`p-4 rounded-xl border text-xs font-bold flex items-center justify-between ${
+            statusMessage.type === 'success'
+              ? 'bg-green-500/10 border-green-500/30 text-green-700 dark:text-green-300'
+              : 'bg-error/10 border-error/30 text-error'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-base">
+              {statusMessage.type === 'success' ? 'check_circle' : 'error'}
+            </span>
+            <span>{statusMessage.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            className="text-xs underline ml-4 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div className="glass-card p-6 md:p-8 rounded-2xl border-outline-variant/30 flex flex-col gap-6">
         <form onSubmit={handleSave} className="flex flex-col gap-6">
@@ -88,7 +178,7 @@ export const StudentSettings: React.FC = () => {
               {photoPreview ? (
                 <img src={getFullPhotoUrl(photoPreview)} className="object-cover w-full h-full" alt="Avatar preview" />
               ) : (
-                name.charAt(0).toUpperCase()
+                avatarInitial
               )}
               <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity text-white text-xs font-semibold">
                 Change Photo
@@ -149,7 +239,7 @@ export const StudentSettings: React.FC = () => {
               <button 
                 type="button"
                 onClick={toggleTheme}
-                className="px-4 py-2 bg-primary/10 text-primary border border-primary/20 rounded-xl text-xs font-semibold hover:bg-primary/20"
+                className="px-4 py-2 bg-primary/10 text-primary border border-primary/20 rounded-xl text-xs font-semibold hover:bg-primary/20 cursor-pointer"
               >
                 {theme === 'dark' ? 'Switch to Light' : 'Switch to Dark'}
               </button>

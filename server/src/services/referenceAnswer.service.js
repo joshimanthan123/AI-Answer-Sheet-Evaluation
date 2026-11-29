@@ -291,8 +291,11 @@ export class ReferenceAnswerService {
 
           try {
             const possiblePyExes = [
+              path.join(process.cwd(), "..", "ocr-service", ".venv", "bin", "python"),
+              path.join(process.cwd(), "ocr-service", ".venv", "bin", "python"),
               path.join(process.cwd(), "..", "ocr-service", ".venv", "Scripts", "python.exe"),
               path.join(process.cwd(), "ocr-service", ".venv", "Scripts", "python.exe"),
+              "python3",
               "python",
             ];
             const possiblePyScripts = [
@@ -300,9 +303,9 @@ export class ReferenceAnswerService {
               path.join(process.cwd(), "ocr-service", "extract_file_text.py"),
             ];
 
-            let pyExeToUse = "python";
+            let pyExeToUse = process.platform === "win32" ? "python" : "python3";
             for (const pe of possiblePyExes) {
-              if (pe !== "python" && fs.existsSync(pe)) {
+              if (pe !== "python" && pe !== "python3" && fs.existsSync(pe)) {
                 pyExeToUse = pe;
                 break;
               }
@@ -432,29 +435,6 @@ export class ReferenceAnswerService {
             ocrConfidence: ocrResultData.recognition.confidence || 0.85,
           });
         }
-      } else if (examQuestions && examQuestions.length > 0) {
-        // Fallback: If OCR service is offline, map exam questions
-        for (let i = 0; i < examQuestions.length; i++) {
-          const eq = examQuestions[i];
-          const qNum = Number(eq.questionNumber) || (i + 1);
-          const defaultText = `Answer text for question ${qNum}.`;
-          const knowledge = this.extractKnowledge(defaultText, eq.questionText);
-
-          extractedQuestions.push({
-            questionNumber: qNum,
-            questionId: eq._id,
-            questionText: eq.questionText || `Question ${qNum}`,
-            answerText: "",
-            maximumMarks: Number(eq.maximumMarks) || 5,
-            awardedMarks: 0,
-            keywords: eq.keywords || knowledge.keywords,
-            concepts: knowledge.concepts,
-            partialCreditPoints: knowledge.partialCreditPoints,
-            facultyComment: "",
-            verificationStatus: "pending",
-            ocrConfidence: 0.75,
-          });
-        }
       }
 
       if (extractedQuestions.length > 0) {
@@ -464,7 +444,8 @@ export class ReferenceAnswerService {
         reference.processingError = ocrErrorDetail ? `Warning: ${ocrErrorDetail}` : "";
       } else {
         reference.processingStatus = "FAILED";
-        reference.processingError = ocrErrorDetail || "Failed to extract text or questions from sheet";
+        reference.processingError =
+          ocrErrorDetail || "OCR extraction returned no readable text from the uploaded reference sheet.";
       }
 
       await reference.save();
@@ -479,6 +460,32 @@ export class ReferenceAnswerService {
       reference.processingError = err.message;
       await reference.save();
       throw err;
+    }
+  }
+
+  /**
+   * Verify faculty ownership of a reference answer record (admins always allowed).
+   */
+  async assertOwnership(reference, user) {
+    if (!user || user.role === "admin") return;
+    if (user.role === "faculty") {
+      const uid = user._id.toString();
+      const uploadedById = reference.uploadedBy?._id
+        ? reference.uploadedBy._id.toString()
+        : reference.uploadedBy?.toString();
+      if (uploadedById && uploadedById === uid) return;
+
+      const examRefId = reference.examId?._id || reference.examId;
+      if (examRefId) {
+        const exam = await Exam.findById(examRefId).select("createdBy subject").lean();
+        if (exam && exam.createdBy && exam.createdBy.toString() === uid) return;
+      }
+      const subjectRefId = reference.subjectId?._id || reference.subjectId;
+      if (subjectRefId) {
+        const subj = await Subject.findById(subjectRefId).select("faculty").lean();
+        if (subj && subj.faculty && subj.faculty.toString() === uid) return;
+      }
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "You do not have permission to access this reference answer.");
     }
   }
 
@@ -500,20 +507,49 @@ export class ReferenceAnswerService {
     const skip = (parseInt(page, 10) - 1) * parseInt(limit, 10);
     const filter = { isDeleted: false };
 
+    if (user && user.role === "faculty") {
+      const facultySubjects = await Subject.find({ faculty: user._id, isDeleted: false }).select("_id").lean();
+      const subjectIds = facultySubjects.map((s) => s._id);
+      const facultyExams = await Exam.find({
+        $or: [{ createdBy: user._id }, { subject: { $in: subjectIds } }],
+        isDeleted: false,
+      })
+        .select("_id")
+        .lean();
+      const examIds = facultyExams.map((e) => e._id);
+      filter.$and = [
+        {
+          $or: [
+            { uploadedBy: user._id },
+            { examId: { $in: examIds } },
+            { subjectId: { $in: subjectIds } },
+          ],
+        },
+      ];
+    }
+
     if (examId) filter.examId = examId;
     if (subjectId) filter.subjectId = subjectId;
     if (academicYear) filter.academicYear = academicYear;
     if (processingStatus) filter.processingStatus = processingStatus;
     if (verificationStatus) filter.verificationStatus = verificationStatus;
 
-    if (search) {
-      filter.$or = [
-        { academicYear: { $regex: search, $options: "i" } },
-        { description: { $regex: search, $options: "i" } },
-        { "sourceFile.filename": { $regex: search, $options: "i" } },
-        { "questions.questionText": { $regex: search, $options: "i" } },
-        { "questions.answerText": { $regex: search, $options: "i" } },
-      ];
+    if (search && typeof search === "string") {
+      const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const searchOr = {
+        $or: [
+          { academicYear: { $regex: escapedSearch, $options: "i" } },
+          { description: { $regex: escapedSearch, $options: "i" } },
+          { "sourceFile.filename": { $regex: escapedSearch, $options: "i" } },
+          { "questions.questionText": { $regex: escapedSearch, $options: "i" } },
+          { "questions.answerText": { $regex: escapedSearch, $options: "i" } },
+        ],
+      };
+      if (filter.$and) {
+        filter.$and.push(searchOr);
+      } else {
+        Object.assign(filter, searchOr);
+      }
     }
 
     const [references, total] = await Promise.all([
@@ -542,7 +578,7 @@ export class ReferenceAnswerService {
   /**
    * Get single reference answer by ID
    */
-  async getReferenceById(id) {
+  async getReferenceById(id, user = null) {
     const reference = await ReferenceAnswer.findOne({ _id: id, isDeleted: false })
       .populate("examId", "title totalMarks duration examType questions")
       .populate("subjectId", "name code department")
@@ -553,17 +589,19 @@ export class ReferenceAnswerService {
       throw new ApiError(STATUS_CODES.NOT_FOUND, "Reference answer not found");
     }
 
+    await this.assertOwnership(reference, user);
     return reference;
   }
 
   /**
    * Update specific question extracted data in reference answer
    */
-  async updateQuestionData(referenceId, questionSubIdOrNum, updateData) {
+  async updateQuestionData(referenceId, questionSubIdOrNum, updateData, user = null) {
     const reference = await ReferenceAnswer.findOne({ _id: referenceId, isDeleted: false });
     if (!reference) {
       throw new ApiError(STATUS_CODES.NOT_FOUND, "Reference answer not found");
     }
+    await this.assertOwnership(reference, user);
 
     const targetStr = questionSubIdOrNum.toString();
     const questionIndex = reference.questions.findIndex(
@@ -633,11 +671,12 @@ export class ReferenceAnswerService {
   /**
    * Approve reference answer
    */
-  async approveReference(id) {
+  async approveReference(id, user = null) {
     const reference = await ReferenceAnswer.findOne({ _id: id, isDeleted: false });
     if (!reference) {
       throw new ApiError(STATUS_CODES.NOT_FOUND, "Reference answer not found");
     }
+    await this.assertOwnership(reference, user);
 
     reference.verificationStatus = "APPROVED";
     reference.processingStatus = "APPROVED";
@@ -653,11 +692,12 @@ export class ReferenceAnswerService {
   /**
    * Reject reference answer
    */
-  async rejectReference(id, reason = "") {
+  async rejectReference(id, reason = "", user = null) {
     const reference = await ReferenceAnswer.findOne({ _id: id, isDeleted: false });
     if (!reference) {
       throw new ApiError(STATUS_CODES.NOT_FOUND, "Reference answer not found");
     }
+    await this.assertOwnership(reference, user);
 
     reference.verificationStatus = "REJECTED";
     if (reason) {
@@ -678,11 +718,12 @@ export class ReferenceAnswerService {
   /**
    * Delete reference answer (soft delete)
    */
-  async deleteReference(id) {
+  async deleteReference(id, user = null) {
     const reference = await ReferenceAnswer.findOne({ _id: id, isDeleted: false });
     if (!reference) {
       throw new ApiError(STATUS_CODES.NOT_FOUND, "Reference answer not found");
     }
+    await this.assertOwnership(reference, user);
 
     reference.isDeleted = true;
     await reference.save();

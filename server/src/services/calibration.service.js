@@ -1,9 +1,22 @@
 import EvaluationFeedback from "../models/EvaluationFeedback.js";
 import Evaluation from "../models/Evaluation.js";
 import Exam from "../models/Exam.js";
+import Subject from "../models/Subject.js";
 import ApiError from "../utils/ApiError.js";
 import { STATUS_CODES } from "../constants/statusCodes.js";
 import logger from "../utils/logger.js";
+
+const getFacultyAllowedExamIds = async (userId) => {
+  const facultySubjects = await Subject.find({ faculty: userId, isDeleted: false }).select("_id").lean();
+  const subjectIds = facultySubjects.map((s) => s._id);
+  const facultyExams = await Exam.find({
+    $or: [{ createdBy: userId }, { subject: { $in: subjectIds } }],
+    isDeleted: false,
+  })
+    .select("_id")
+    .lean();
+  return facultyExams.map((e) => e._id);
+};
 
 /**
  * Builds standard MongoDB filter for calibration queries based on user role and query parameters.
@@ -12,12 +25,21 @@ const buildCalibrationFilter = async (query = {}, requestingUser) => {
   const filter = { isDeleted: false };
 
   if (requestingUser.role === "faculty") {
-    const facultyExams = await Exam.find({ createdBy: requestingUser._id, isDeleted: false }).select("_id");
-    const examIds = facultyExams.map((e) => e._id);
-    filter.examId = { $in: examIds };
+    const examIds = await getFacultyAllowedExamIds(requestingUser._id);
+    if (query.examId) {
+      const allowed = examIds.some((id) => id.toString() === String(query.examId));
+      if (!allowed) {
+        // Return impossible filter rather than leaking another faculty's exam data
+        filter.examId = { $in: [] };
+        return filter;
+      }
+      filter.examId = query.examId;
+    } else {
+      filter.examId = { $in: examIds };
+    }
+  } else if (query.examId) {
+    filter.examId = query.examId;
   }
-
-  if (query.examId) filter.examId = query.examId;
   if (query.subjectId) filter.subjectId = query.subjectId;
   if (query.questionNumber) filter.questionNumber = String(query.questionNumber);
   if (query.reviewStatus) filter.reviewStatus = query.reviewStatus;
@@ -403,6 +425,13 @@ export const updateLearningApproval = async (feedbackId, approvedForLearning, re
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Feedback record not found.");
   }
 
+  if (requestingUser.role === "faculty") {
+    const allowedExamIds = await getFacultyAllowedExamIds(requestingUser._id);
+    if (!allowedExamIds.some((id) => id.toString() === String(feedback.examId))) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "You are not authorized to modify feedback for this exam.");
+    }
+  }
+
   feedback.approvedForLearning = Boolean(approvedForLearning);
   await feedback.save();
 
@@ -422,6 +451,14 @@ export const getEvaluationReviewHistory = async (evaluationId, requestingUser) =
 
   if (!evaluation) {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Evaluation record not found.");
+  }
+
+  if (requestingUser && requestingUser.role === "faculty") {
+    const allowedExamIds = await getFacultyAllowedExamIds(requestingUser._id);
+    const evalExamId = evaluation.answerSheet?.exam?.toString() || evaluation.exam?.toString();
+    if (evalExamId && !allowedExamIds.some((id) => id.toString() === evalExamId)) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "You are not authorized to view this review history.");
+    }
   }
 
   const feedbackRecords = await EvaluationFeedback.find({

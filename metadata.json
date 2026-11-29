@@ -1,0 +1,5 @@
+{
+  "name": "GradeAI - Next-Gen AI Answer Sheet Evaluation System",
+  "description": "AI-based automated answer sheet evaluation platform with handwritten recognition, semantic rubric grading, faculty calibration, and student exam workspaces.",
+  "requestFramePermissions": []
+}

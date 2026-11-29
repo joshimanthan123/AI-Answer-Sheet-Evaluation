@@ -1,231 +1,254 @@
-from dataclasses import dataclass, field
 import time
 import logging
+from dataclasses import dataclass, field
+from typing import Optional, Tuple, Dict, Any, Union
 import numpy as np
-from app.utils.image_utils import (
-    load_image,
-    save_image,
-    resize_keep_aspect_ratio,
-    convert_to_grayscale,
-    remove_noise,
-    enhance_contrast,
-    get_skew_angle,
-    deskew,
-    adaptive_threshold,
-    morphological_cleanup
-)
 
-logger = logging.getLogger("app.services.preprocess_service")
+from app.utils import image_utils
+
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class PreprocessConfig:
     """
-    Configuration parameters for custom control of the image preprocessing pipeline steps.
+    Configuration parameters for the OpenCV Image Preprocessing pipeline.
+    Optimized for 300 DPI answer sheets while preserving thin handwriting strokes.
     """
+    dpi: int = 300
     resize: bool = True
+    max_width: int = 3508
+    max_height: int = 3508
+    rotate_correct: bool = True
+    perspective_correct: bool = True
     grayscale: bool = True
     denoise: bool = True
+    blur_kernel_size: int = 3
     contrast: bool = True
+    illumination_normalize: bool = True
+    clahe_clip_limit: float = 2.0
+    clahe_grid_size: Tuple[int, int] = (8, 8)
     deskew: bool = True
-    threshold: bool = True
-    morphology: bool = True
-
-    # Custom threshold parameters
-    max_width: int = 1500
-    max_height: int = 1500
-    blur_kernel_size: int = 5
-    threshold_block_size: int = 11
-    threshold_c: int = 2
-    morphology_op: str = "open"
-    morphology_kernel_size: int = 3
+    threshold: bool = False
+    adaptive_block_size: int = 15
+    adaptive_c: int = 4
+    morphology: bool = False
+    morphology_op: str = "close"
+    morphology_kernel: Tuple[int, int] = (2, 2)
+    generate_variants: bool = True
 
 
 @dataclass
 class PreprocessResult:
     """
-    Structured outcome of the image preprocessing pipeline containing the intermediate steps
-    and calculation metadata.
+    Structured container holding the output of the preprocessing pipeline
+    along with original/intermediate comparison variants and execution metadata.
     """
     original: np.ndarray
-    grayscale: np.ndarray | None
     processed: np.ndarray
-    metadata: dict
+    grayscale: Optional[np.ndarray] = None
+    variants: Dict[str, np.ndarray] = field(default_factory=dict)
+    selected_variant: str = "clahe_enhanced"
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 class ImagePreprocessor:
     """
-    Stateless high-level orchestrator for loading, preprocessing, and saving document images.
-    Encapsulates sequential execution, timing metrics, and configuration options.
+    Service class responsible for executing the OpenCV document image preprocessing pipeline.
+    Maintains the original image and generates comparison variants ('original', 'clahe_enhanced',
+    'adaptive_binary') to maximize OCR accuracy on both clear and degraded handwriting.
     """
-    
-    @staticmethod
-    def load(source: str | bytes) -> np.ndarray:
+
+    def __init__(self, default_config: Optional[PreprocessConfig] = None):
+        self.default_config = default_config or PreprocessConfig()
+
+    def load(self, source: Union[str, bytes, np.ndarray], dpi: int = 300) -> np.ndarray:
         """
-        Loads an image from files or raw bytes. Delegates to image_utils.
-        
-        Args:
-            source: Path to file or image content bytes.
-            
-        Returns:
-            np.ndarray: Loaded image array.
+        Loads an image from a file path, raw bytes, or validates an existing numpy array.
         """
-        logger.info("Loading image from provided source...")
-        try:
-            image = load_image(source)
-            logger.info("Image loaded successfully. Dimensions: %s", image.shape)
-            return image
-        except Exception as e:
-            logger.exception("Failed to load image.")
-            raise
-
-    @staticmethod
-    def save(image: np.ndarray, output_path: str) -> None:
-        """
-        Writes an image to disk. Delegates to image_utils.
-        
-        Args:
-            image: Image array.
-            output_path: Target write directory & filename.
-        """
-        logger.info("Saving image to path: %s", output_path)
-        try:
-            save_image(image, output_path)
-            logger.info("Image saved successfully.")
-        except Exception as e:
-            logger.exception("Failed to save image to %s", output_path)
-            raise
-
-    @staticmethod
-    def preprocess(image: np.ndarray, config: PreprocessConfig = None) -> PreprocessResult:
-        """
-        Executes sequence of image preprocessing operations based on configuration.
-        Tracks execution times, shape transformations, and skew angles.
-        
-        Args:
-            image: The input numpy image array.
-            config: Optional PreprocessConfig instance. Defaults to everything enabled.
-            
-        Returns:
-            PreprocessResult: Object containing original, grayscale, processed image, and metadata.
-        """
-        if config is None:
-            config = PreprocessConfig()
-
-        start_time = time.time()
-        steps_executed = []
-        metadata = {}
-
-        # Capture original size info
-        original_shape = image.shape
-        metadata["original_size"] = (original_shape[1], original_shape[0])  # (width, height)
-        metadata["deskew_angle"] = 0.0
-
-        current_img = image.copy()
-        gray_img = None
-
-        # 1. Resize Step
-        if config.resize:
-            step_start = time.time()
-            current_img = resize_keep_aspect_ratio(
-                current_img, 
-                config.max_width, 
-                config.max_height
-            )
-            step_elapsed = time.time() - step_start
-            steps_executed.append("resize")
-            logger.info("Resize step completed in %.4fs. New shape: %s", step_elapsed, current_img.shape)
-
-        # 2. Grayscale Step
-        if config.grayscale:
-            step_start = time.time()
-            current_img = convert_to_grayscale(current_img)
-            gray_img = current_img.copy()
-            step_elapsed = time.time() - step_start
-            steps_executed.append("grayscale")
-            logger.info("Grayscale conversion completed in %.4fs.", step_elapsed)
+        if isinstance(source, np.ndarray):
+            image_utils.validate_image(source)
+            return source.copy()
+        elif isinstance(source, str):
+            logger.info("Loading image from path: %s", source)
+            return image_utils.load_image_from_path(source, dpi=dpi)
+        elif isinstance(source, (bytes, bytearray)):
+            logger.info("Loading image from byte stream (%d bytes) at %d DPI", len(source), dpi)
+            return image_utils.load_image_from_bytes(bytes(source), dpi=dpi)
         else:
-            # If grayscale is disabled but user wants adaptive threshold, 
-            # we need a fallback or grayscale reference
-            if len(current_img.shape) == 2:
-                gray_img = current_img.copy()
+            raise ValueError(f"Unsupported image source type: {type(source)}")
+
+    def preprocess(
+        self,
+        image: np.ndarray,
+        config: Optional[PreprocessConfig] = None
+    ) -> PreprocessResult:
+        """
+        Executes the configured preprocessing steps sequentially on the input image,
+        preserving thin handwriting strokes and keeping comparison variants.
+        """
+        start_time = time.perf_counter()
+        cfg = config or self.default_config
+
+        image_utils.validate_image(image)
+        original_copy = image.copy()
+        current = image.copy()
+
+        orig_h, orig_w = current.shape[:2]
+        steps_executed = []
+        deskew_angle = 0.0
+        rotation_angle = 0
+        perspective_applied = False
+        gray_snapshot = None
+        variants: Dict[str, np.ndarray] = {"original": original_copy}
+
+        logger.info("Starting image preprocessing. Original size: %dx%d", orig_w, orig_h)
+
+        # 1. Perspective Correction for camera-captured answer sheets
+        if cfg.perspective_correct:
+            current, perspective_applied = image_utils.correct_perspective(current)
+            if perspective_applied:
+                variants["perspective_corrected"] = current.copy()
+                steps_executed.append("perspective_correction")
+
+        # 2. Resolution Optimization / Resize
+        if cfg.resize:
+            current = image_utils.optimize_resolution(
+                current,
+                min_short_side=1000,
+                max_long_side=max(cfg.max_width, cfg.max_height)
+            )
+            if current.shape[:2] != (orig_h, orig_w):
+                steps_executed.append(f"resize({current.shape[1]}x{current.shape[0]})")
+
+        # 3. Automatic Rotation Correction (0/90/270)
+        if cfg.rotate_correct:
+            current, rotation_angle = image_utils.detect_and_correct_rotation(current)
+            if rotation_angle != 0:
+                steps_executed.append(f"rotate({rotation_angle}deg)")
+
+        # 4. Deskewing (applied before cropping/binarizing so all variants share upright geometry)
+        if cfg.deskew:
+            current, deskew_angle = image_utils.deskew(current)
+            steps_executed.append(f"deskew({deskew_angle}deg)")
+
+        variants["upright_original"] = current.copy()
+
+        # 5. Grayscale Conversion
+        if cfg.grayscale:
+            current = image_utils.to_grayscale(current)
+            gray_snapshot = current.copy()
+            variants["grayscale"] = gray_snapshot
+            steps_executed.append("grayscale")
+
+        # 6. Mild Edge-Preserving Denoising
+        if cfg.denoise:
+            current = image_utils.denoise(current, cfg.blur_kernel_size)
+            steps_executed.append(f"denoise(k={cfg.blur_kernel_size})")
+
+        # 7. CLAHE Contrast Enhancement
+        if cfg.contrast:
+            current = image_utils.enhance_contrast(
+                current, cfg.clahe_clip_limit, cfg.clahe_grid_size
+            )
+            steps_executed.append("clahe_contrast")
+
+        clahe_variant = current.copy()
+        variants["clahe_enhanced"] = clahe_variant
+
+        # 8. Illumination Normalization + Stroke-Preserving Sharpening (for shadowed camera captures)
+        illum_variant = None
+        if cfg.illumination_normalize or cfg.generate_variants:
+            illum_variant = image_utils.normalize_illumination_and_sharpen(
+                gray_snapshot if gray_snapshot is not None else variants["upright_original"]
+            )
+            variants["illumination_normalized"] = illum_variant
+            steps_executed.append("illumination_normalize")
+
+        # 9. Adaptive Thresholding variant for comparison & degraded scans
+        if cfg.generate_variants or cfg.threshold:
+            binary_source = illum_variant if illum_variant is not None else clahe_variant
+            binary_variant = image_utils.adaptive_threshold(
+                binary_source, cfg.adaptive_block_size, cfg.adaptive_c
+            )
+            if cfg.morphology:
+                binary_variant = image_utils.morphological_cleanup(
+                    binary_variant, cfg.morphology_op, cfg.morphology_kernel
+                )
+            variants["adaptive_binary"] = binary_variant
+
+        # Select optimal variant objectively from image quality metrics
+        selected_variant = "clahe_enhanced"
+        if cfg.threshold:
+            current = variants["adaptive_binary"]
+            selected_variant = "adaptive_binary"
+            steps_executed.append("adaptive_threshold")
+            if cfg.morphology:
+                steps_executed.append(f"morphology({cfg.morphology_op})")
+        else:
+            orig_metrics = image_utils.compute_image_quality_metrics(variants["upright_original"])
+            clahe_metrics = image_utils.compute_image_quality_metrics(clahe_variant)
+            illum_metrics = (
+                image_utils.compute_image_quality_metrics(illum_variant)
+                if illum_variant is not None
+                else None
+            )
+            # Dark/shadowed camera captures benefit strongly from illumination normalization
+            if (
+                illum_variant is not None
+                and illum_metrics is not None
+                and orig_metrics["contrast"] < 38.0
+                and illum_metrics["sharpness"] >= clahe_metrics["sharpness"] * 0.9
+            ):
+                current = illum_variant
+                selected_variant = "illumination_normalized"
+            elif orig_metrics["contrast"] >= 58.0 and orig_metrics["sharpness"] > clahe_metrics["sharpness"] * 1.15:
+                current = variants["upright_original"]
+                selected_variant = "upright_original"
             else:
-                gray_img = convert_to_grayscale(current_img)
+                current = clahe_variant
+                selected_variant = "clahe_enhanced"
 
-        # 3. Denoise Step
-        if config.denoise:
-            step_start = time.time()
-            current_img = remove_noise(current_img, config.blur_kernel_size)
-            step_elapsed = time.time() - step_start
-            steps_executed.append("denoise")
-            logger.info("Gaussian Blur noise removal completed in %.4fs.", step_elapsed)
+        elapsed = time.perf_counter() - start_time
+        final_h, final_w = current.shape[:2]
 
-        # 4. Enhance Contrast Step
-        if config.contrast:
-            step_start = time.time()
-            current_img = enhance_contrast(current_img)
-            step_elapsed = time.time() - step_start
-            steps_executed.append("contrast")
-            logger.info("CLAHE contrast enhancement completed in %.4fs.", step_elapsed)
+        variant_metrics = {
+            name: image_utils.compute_image_quality_metrics(v_img)
+            for name, v_img in variants.items()
+        }
 
-        # 5. Deskew Step
-        if config.deskew:
-            step_start = time.time()
-            # Calculate skew angle on current image
-            angle = get_skew_angle(current_img)
-            metadata["deskew_angle"] = angle
-            
-            # Apply rotation
-            current_img = deskew(current_img)
-            
-            # If the grayscale checkpoint was set, rotate it too so we preserve aligned grayscale
-            if gray_img is not None and abs(angle) >= 0.05:
-                # Re-apply deskew to grayscale image to keep them aligned
-                gray_img = deskew(gray_img)
-
-            step_elapsed = time.time() - step_start
-            steps_executed.append("deskew")
-            logger.info("Deskew correction completed in %.4fs. Detected angle: %.2f degrees", step_elapsed, angle)
-
-        # 6. Adaptive Threshold Step
-        if config.threshold:
-            step_start = time.time()
-            current_img = adaptive_threshold(
-                current_img, 
-                config.threshold_block_size, 
-                config.threshold_c
-            )
-            step_elapsed = time.time() - step_start
-            steps_executed.append("threshold")
-            logger.info("Adaptive Threshold completed in %.4fs.", step_elapsed)
-
-        # 7. Morphological Cleanup Step
-        if config.morphology:
-            step_start = time.time()
-            current_img = morphological_cleanup(
-                current_img, 
-                config.morphology_op, 
-                config.morphology_kernel_size
-            )
-            step_elapsed = time.time() - step_start
-            steps_executed.append("morphology")
-            logger.info("Morphological cleanup completed in %.4fs.", step_elapsed)
-
-        # Compile metadata
-        total_time = time.time() - start_time
-        processed_shape = current_img.shape
-        
-        metadata["processing_time"] = round(total_time, 4)
-        metadata["steps_executed"] = steps_executed
-        metadata["processed_size"] = (processed_shape[1], processed_shape[0])  # (width, height)
+        metadata = {
+            "original_size": (orig_w, orig_h),
+            "processed_size": (final_w, final_h),
+            "perspective_applied": perspective_applied,
+            "rotation_angle": rotation_angle,
+            "deskew_angle": deskew_angle,
+            "steps_executed": steps_executed,
+            "selected_variant": selected_variant,
+            "available_variants": list(variants.keys()),
+            "variant_metrics": variant_metrics,
+            "processing_time": round(elapsed, 4),
+        }
 
         logger.info(
-            "Preprocess pipeline completed in %.4fs. Steps: %s. Final Output shape: %s", 
-            total_time, steps_executed, processed_shape
+            "Preprocessing complete in %.4fs. Steps: %s | Selected variant: %s",
+            elapsed,
+            ", ".join(steps_executed),
+            selected_variant,
         )
 
         return PreprocessResult(
-            original=image,
-            grayscale=gray_img,
-            processed=current_img,
-            metadata=metadata
+            original=original_copy,
+            processed=current,
+            grayscale=gray_snapshot,
+            variants=variants,
+            selected_variant=selected_variant,
+            metadata=metadata,
         )
+
+    def save(self, image: np.ndarray, output_path: str) -> str:
+        """
+        Saves a processed image to the specified file path.
+        """
+        logger.info("Saving image to: %s", output_path)
+        return image_utils.save_image(image, output_path)

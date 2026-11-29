@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { studentService } from '../../services/student.service';
+import { useAuth } from '../../context/AuthContext';
 
 export const StudentDashboard: React.FC = () => {
+  const { user } = useAuth();
   const [dashboardData, setDashboardData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -70,14 +72,20 @@ export const StudentDashboard: React.FC = () => {
   }
 
   const {
+    studentProfile = null,
     activeExams = 0,
     upcomingExams = 0,
     completedExams = 0,
     averageMarks = null,
     activeExam = null,
     latestResult = null,
-    pipeline = { submissionId: null, status: 'idle', currentStage: null, progress: 0 }
+    pipeline = { submissionId: null, examId: null, status: 'idle', currentStage: null, progress: 0 }
   } = dashboardData || {};
+
+  const studentName = studentProfile?.name || user?.name || 'Student';
+  const studentEmail = studentProfile?.email || user?.email || '';
+  const studentRollNo = studentProfile?.rollNo || (user as any)?.rollNo || '24-CSE-0042';
+  const studentDepartment = studentProfile?.department || (user as any)?.department || 'Computer Science & Engineering';
 
   // Student AI pipeline steps representation
   const pipelineSteps = [
@@ -89,12 +97,60 @@ export const StudentDashboard: React.FC = () => {
     { label: 'Results Published', icon: 'verified', desc: 'Grades released to student portal.', progressVal: 100 }
   ];
 
+  const liveStatusExamOrSubId = pipeline?.examId || activeExam?.id || latestResult?.examId || pipeline?.submissionId;
+
   return (
     <div className="flex flex-col gap-8 text-left animate-fade-in">
-      {/* Intro Header */}
-      <div>
-        <h2 className="text-2xl font-black text-on-surface font-display">iPad Student Portal</h2>
-        <p className="text-sm text-on-surface-variant mt-1">Write digital exams with Stylus / Apple Pencil and track automated AI/NLP marking workflows.</p>
+      {/* Intro Header & Student Profile Summary */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-black text-on-surface font-display">iPad Student Portal</h2>
+          <p className="text-sm text-on-surface-variant mt-1">
+            Welcome back, <span className="font-bold text-on-surface">{studentName}</span>
+            {studentRollNo ? ` (${studentRollNo})` : ''} • {studentDepartment}
+            {studentEmail ? ` • ${studentEmail}` : ''}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to="/student/exams"
+            className="px-3 py-1.5 bg-surface-container-low hover:bg-surface-container border border-outline-variant/25 rounded-xl text-xs font-bold text-on-surface transition-all"
+          >
+            My Exams
+          </Link>
+          <Link
+            to="/student/upload-answer-sheet"
+            className="px-3 py-1.5 bg-surface-container-low hover:bg-surface-container border border-outline-variant/25 rounded-xl text-xs font-bold text-on-surface transition-all"
+          >
+            Submission History
+          </Link>
+          <Link
+            to="/student/results"
+            className="px-3 py-1.5 bg-surface-container-low hover:bg-surface-container border border-outline-variant/25 rounded-xl text-xs font-bold text-on-surface transition-all"
+          >
+            Results
+          </Link>
+          <Link
+            to="/student/analytics"
+            className="px-3 py-1.5 bg-surface-container-low hover:bg-surface-container border border-outline-variant/25 rounded-xl text-xs font-bold text-on-surface transition-all"
+          >
+            Analytics
+          </Link>
+          <Link
+            to="/student/settings"
+            className="px-3 py-1.5 bg-surface-container-low hover:bg-surface-container border border-outline-variant/25 rounded-xl text-xs font-bold text-on-surface transition-all"
+          >
+            Settings
+          </Link>
+          <button
+            type="button"
+            onClick={fetchDashboard}
+            className="px-3 py-1.5 bg-primary/10 hover:bg-primary/20 text-primary rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer transition-all"
+          >
+            <span className="material-symbols-outlined text-sm">refresh</span>
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
 
       {/* Bento Grid layout */}
@@ -148,9 +204,9 @@ export const StudentDashboard: React.FC = () => {
           <h3 className="text-base font-bold text-on-surface flex items-center gap-2 m-0">
             <span className="material-symbols-outlined text-primary">analytics</span> iPad to AI Grading Pipeline Workflow
           </h3>
-          {pipeline.submissionId && (
+          {liveStatusExamOrSubId && (
             <Link 
-              to={`/student/exams/${pipeline.submissionId}/submission-status`}
+              to={`/student/exams/${liveStatusExamOrSubId}/submission-status`}
               className="text-xs text-primary font-bold hover:underline flex items-center gap-1 cursor-pointer font-sans"
             >
               Track Live Status

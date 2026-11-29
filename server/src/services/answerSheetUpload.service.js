@@ -1,8 +1,10 @@
+import fs from "fs";
 import AnswerSheet from "../models/AnswerSheet.js";
 import Exam from "../models/Exam.js";
 import ApiError from "../utils/ApiError.js";
 import { STATUS_CODES } from "../constants/statusCodes.js";
 import evaluationPipelineService from "./ai/evaluationPipeline.service.js";
+import { processAnswerSheetBackground } from "./answerSheet.service.js";
 import logger from "../utils/logger.js";
 
 export class AnswerSheetUploadService {
@@ -27,7 +29,24 @@ export class AnswerSheetUploadService {
       );
     }
 
-    const fileUrl = `/uploads/${file.filename}`;
+    const fileUrl = file.filename
+      ? `/uploads/${file.filename}`
+      : file.path
+      ? `/uploads/${file.path.replace(/\\/g, "/").split("/").pop()}`
+      : "";
+    const defaultProvider = (process.env.HWR_PROVIDER || "textract").toLowerCase();
+    const initialPages = fileUrl
+      ? [
+          {
+            pageNumber: 1,
+            originalFileReference: fileUrl,
+            processedFileReference: fileUrl,
+            processingStatus: "UPLOADED",
+            provider: defaultProvider,
+          },
+        ]
+      : [];
+
     const answerSheet = await AnswerSheet.create({
       student: userId,
       exam: examId,
@@ -35,9 +54,15 @@ export class AnswerSheetUploadService {
       submissionType: "UPLOAD",
       uploadedFileName: file.originalname,
       uploadedFileUrl: fileUrl,
+      documentReference: fileUrl,
+      originalImageReference: fileUrl,
+      ocrProvider: defaultProvider,
       fileType: file.mimetype,
       fileSize: file.size,
+      pages: initialPages,
       uploadStatus: "Uploaded",
+      processingStatus: "processing",
+      ocrStatus: "processing",
       attemptNo,
       isFinalSubmission: true,
       submissionStatus: "Pending AI Evaluation",
@@ -46,22 +71,46 @@ export class AnswerSheetUploadService {
       updatedBy: userId,
     });
 
-    evaluationPipelineService.queueEvaluation(answerSheet._id, userId).catch((err) => {
+    const fileBuffer = file.buffer
+      ? file.buffer
+      : file.path && fs.existsSync(file.path)
+      ? fs.readFileSync(file.path)
+      : Buffer.alloc(0);
+
+    logger.info(
+      `[Pipeline][Upload] Created AnswerSheet ${answerSheet._id} (file="${file.originalname}", url="${fileUrl}", mime="${file.mimetype}", bytes=${fileBuffer.length}, provider="${defaultProvider}")`
+    );
+
+    // Run 300 DPI PDF/Image OCR + Question Segmentation before queueing AI evaluation
+    const ocrPromise = processAnswerSheetBackground(
+      answerSheet._id,
+      fileBuffer,
+      file.mimetype || "application/pdf",
+      file.originalname || "answer_sheet.pdf",
+      examId,
+      userId,
+      userId
+    ).catch((err) => {
       logger.error(
-        `Failed to trigger AI evaluation for uploaded answer sheet ${answerSheet._id}: ${err.message}`
+        `[Pipeline][Upload] Failed to run OCR background pipeline for uploaded answer sheet ${answerSheet._id}: ${err.message}`
       );
     });
 
-    return answerSheet;
+    await Promise.race([
+      ocrPromise,
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
+
+    const updatedSheet = await AnswerSheet.findById(answerSheet._id);
+    return updatedSheet || answerSheet;
   }
 
   async getUploadedAnswerSheets(examId, userId) {
     return await AnswerSheet.find({
       student: userId,
       exam: examId,
-      submissionType: "UPLOAD",
       isDeleted: false,
-    }).sort({ attemptNo: -1 });
+    }).sort({ attemptNo: -1, createdAt: -1 });
   }
 
   async deleteUploadedAnswerSheet(answerSheetId, userId) {

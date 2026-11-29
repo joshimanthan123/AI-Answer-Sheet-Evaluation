@@ -135,14 +135,26 @@ export const getFeedbackHistory = async (query = {}, requestingUser) => {
 
   const filter = { isDeleted: false };
 
-  // Faculty access control: if faculty role, restrict to exams created by them unless admin
+  // Faculty access control: if faculty role, restrict to exams created by or assigned to them unless admin
   if (requestingUser.role === "faculty") {
-    const facultyExams = await Exam.find({ createdBy: requestingUser._id, isDeleted: false }).select("_id");
+    const Subject = (await import("../models/Subject.js")).default;
+    const facultySubjects = await Subject.find({ faculty: requestingUser._id, isDeleted: false }).select("_id");
+    const subjectIds = facultySubjects.map((s) => s._id);
+    const facultyExams = await Exam.find({
+      $or: [{ createdBy: requestingUser._id }, { subject: { $in: subjectIds } }],
+      isDeleted: false,
+    }).select("_id");
     const examIds = facultyExams.map((e) => e._id);
-    filter.examId = { $in: examIds };
-  }
-
-  if (examId) {
+    if (examId) {
+      const allowed = examIds.some((id) => id.toString() === String(examId));
+      if (!allowed) {
+        return { items: [], total: 0, page: parseInt(page) || 1, limit: parseInt(limit) || 10, totalPages: 0 };
+      }
+      filter.examId = examId;
+    } else {
+      filter.examId = { $in: examIds };
+    }
+  } else if (examId) {
     filter.examId = examId;
   }
   if (questionNumber) {

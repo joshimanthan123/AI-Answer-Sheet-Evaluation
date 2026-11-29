@@ -41,6 +41,13 @@ export const validateAccess = async (answerSheet, userId) => {
     if (exam.createdBy && exam.createdBy.toString() === userId.toString()) {
       return exam;
     }
+    if (exam.subject && mongoose.models.Subject) {
+      const Subject = mongoose.model("Subject");
+      const ownedSubject = await Subject.findOne({ _id: exam.subject, faculty: userId, isDeleted: false }).select("_id");
+      if (ownedSubject) {
+        return exam;
+      }
+    }
   }
 
   throw new ApiError(STATUS_CODES.FORBIDDEN, "Faculty member is not authorized to review this answer sheet.");
@@ -60,9 +67,18 @@ export const getReviewQueue = async (filters = {}, userId) => {
 
   const mongoQuery = { isDeleted: false };
 
-  // Authorization check on exam ownership
+  // Authorization check on exam ownership (createdBy or subject faculty)
   if (user.role !== "admin") {
-    const exams = await Exam.find({ createdBy: userId, isDeleted: false });
+    let subjectIds = [];
+    if (mongoose.models.Subject) {
+      const Subject = mongoose.model("Subject");
+      const facultySubjects = await Subject.find({ faculty: userId, isDeleted: false }).select("_id");
+      subjectIds = facultySubjects.map((s) => s._id);
+    }
+    const exams = await Exam.find({
+      $or: [{ createdBy: userId }, { subject: { $in: subjectIds } }],
+      isDeleted: false,
+    }).select("_id");
     const examIds = exams.map((e) => e._id);
     mongoQuery.exam = { $in: examIds };
   }
@@ -85,13 +101,42 @@ export const getReviewQueue = async (filters = {}, userId) => {
     mongoQuery.student = filters.studentId;
   }
 
-  if (filters.status) {
+  const normalizedStatus = filters.status ? String(filters.status).toUpperCase() : "";
+
+  if (normalizedStatus === "ALL") {
+    // Exclude abandoned unsubmitted digital drafts with 0 answers
+    mongoQuery.$nor = [
+      { submissionStatus: "Started", submissionType: "DIGITAL", answers: { $size: 0 } },
+    ];
+  } else if (normalizedStatus === "FAILED") {
+    mongoQuery.$or = [
+      { ocrStatus: "failed" },
+      { processingStatus: "failed" },
+      { submissionStatus: "Failed" },
+      { evaluationStatus: "EVALUATION_FAILED" },
+    ];
+  } else if (normalizedStatus === "PROCESSING") {
+    mongoQuery.$or = [
+      { ocrStatus: { $in: ["pending", "processing"] } },
+      { processingStatus: { $in: ["uploaded", "processing"] } },
+      { evaluationStatus: { $in: ["EVALUATION_QUEUED", "AI_EVALUATING"] } },
+      { submissionStatus: { $in: ["Submitted", "Pending AI Evaluation", "Processing"] } },
+    ];
+  } else if (normalizedStatus === "AWAITING_ANSWER_KEY") {
+    mongoQuery.evaluationStatus = "AWAITING_ANSWER_KEY";
+  } else if (normalizedStatus === "COMPLETED") {
+    mongoQuery.$or = [
+      { reviewStatus: { $in: ["FINALIZED", "APPROVED", "finalized", "published"] } },
+      { submissionStatus: { $in: ["Published", "Completed", "Finalized"] } },
+      { evaluationStatus: { $in: ["PUBLISHED", "FINALIZED", "finalized"] } },
+    ];
+  } else if (filters.status) {
     mongoQuery.reviewStatus = filters.status;
   } else {
     // Include all submitted answer sheets ready or pending review
     mongoQuery.$or = [
       { reviewStatus: { $in: ["READY_FOR_FACULTY_REVIEW", "FACULTY_REVIEW_IN_PROGRESS", "REVISION_REQUIRED"] } },
-      { submissionStatus: { $in: ["Submitted", "Pending AI Evaluation", "Faculty Review"] } }
+      { submissionStatus: { $in: ["Submitted", "Pending AI Evaluation", "Faculty Review"] } },
     ];
   }
 
@@ -105,13 +150,16 @@ export const getReviewQueue = async (filters = {}, userId) => {
     .skip(skip)
     .limit(limit)
     .populate("student", "name email rollNo department")
-    .populate("exam", "title totalMarks");
+    .populate("exam", "title examCode totalMarks")
+    .populate("subject", "name code");
 
   const sheetIds = answerSheets.map((as) => as._id);
   const evaluations = await Evaluation.find({
     answerSheet: { $in: sheetIds },
     isDeleted: false,
-  }).select("answerSheet questions").lean();
+  })
+    .select("answerSheet questions evaluationStatus totalAwardedMarks totalMaximumMarks percentage confidenceScore")
+    .lean();
 
   const evalMap = new Map();
   evaluations.forEach((ev) => {
@@ -123,18 +171,29 @@ export const getReviewQueue = async (filters = {}, userId) => {
   const data = answerSheets.map((as) => {
     const evaluation = evalMap.get(as._id.toString());
     let lowConfidenceWarningCount = 0;
-    if (evaluation && evaluation.questions) {
+    let avgConfidence = null;
+    if (evaluation && Array.isArray(evaluation.questions) && evaluation.questions.length > 0) {
+      let confSum = 0;
+      let confCount = 0;
       lowConfidenceWarningCount = evaluation.questions.filter((q) => {
-        const hasLowConf = q.confidence !== undefined && q.confidence < 0.7;
+        if (typeof q.confidence === "number") {
+          confSum += q.confidence > 1 ? q.confidence / 100 : q.confidence;
+          confCount++;
+        }
+        const hasLowConf = q.confidence !== undefined && (q.confidence > 1 ? q.confidence < 70 : q.confidence < 0.7);
         const hasLowConfWarning =
           q.warnings &&
           q.warnings.some((w) => w.code && w.code.includes("CONFIDENCE"));
         return hasLowConf || hasLowConfWarning;
       }).length;
+      if (confCount > 0) {
+        avgConfidence = Number(((confSum / confCount) * 100).toFixed(1));
+      }
     }
 
     return {
       answerSheetId: as._id,
+      evaluationId: evaluation?._id || null,
       student: as.student
         ? {
             id: as.student._id,
@@ -148,15 +207,33 @@ export const getReviewQueue = async (filters = {}, userId) => {
         ? {
             id: as.exam._id,
             title: as.exam.title,
+            examCode: as.exam.examCode,
             totalMarks: as.exam.totalMarks,
           }
         : null,
-      evaluationStatus: as.evaluationStatus,
+      subject: as.subject
+        ? {
+            id: as.subject._id,
+            name: as.subject.name,
+            code: as.subject.code,
+          }
+        : null,
+      uploadedFileName: as.uploadedFileName || "",
+      submissionType: as.submissionType || "UPLOAD",
+      submissionStatus: as.submissionStatus,
+      processingStatus: as.processingStatus,
+      ocrStatus: as.ocrStatus,
+      ocrProvider: as.ocrProvider || "",
+      evaluationStatus: as.evaluationStatus || evaluation?.evaluationStatus || "NOT_STARTED",
       reviewStatus: as.reviewStatus,
-      totalAwardedMarks: as.evaluationSummary?.totalAwardedMarks || 0,
-      totalMaximumMarks: as.evaluationSummary?.totalMaximumMarks || 0,
-      percentage: as.evaluationSummary?.percentage || 0,
+      errorMessage: as.errorMessage || as.evaluationError || "",
+      evaluationCurrentStep: as.evaluationCurrentStep || "",
+      totalAwardedMarks: as.evaluationSummary?.totalAwardedMarks ?? evaluation?.totalAwardedMarks ?? 0,
+      totalMaximumMarks: as.evaluationSummary?.totalMaximumMarks ?? evaluation?.totalMaximumMarks ?? as.exam?.totalMarks ?? 0,
+      percentage: as.evaluationSummary?.percentage ?? evaluation?.percentage ?? 0,
+      averageConfidence: avgConfidence,
       lowConfidenceWarningCount,
+      submittedAt: as.submittedAt || as.createdAt,
       evaluationCompletedAt: as.evaluationCompletedAt || as.updatedAt,
     };
   });
@@ -179,7 +256,7 @@ export const getReviewQueue = async (filters = {}, userId) => {
 export const getReviewDetails = async (answerSheetId, userId) => {
   const ansSheet = await AnswerSheet.findOne({ _id: answerSheetId, isDeleted: false })
     .populate("student", "name email rollNo department semester")
-    .populate("exam", "title totalMarks duration questions")
+    .populate("exam", "title examCode totalMarks duration questions")
     .populate("subject", "name code semester");
 
   if (!ansSheet) {
@@ -189,9 +266,6 @@ export const getReviewDetails = async (answerSheetId, userId) => {
   await validateAccess(ansSheet, userId);
 
   const evaluation = await Evaluation.findOne({ answerSheet: answerSheetId, isDeleted: false });
-  if (!evaluation) {
-    throw new ApiError(STATUS_CODES.NOT_FOUND, "Evaluation details not found for this answer sheet.");
-  }
 
   const sheetObj = ansSheet.toObject ? ansSheet.toObject() : { ...ansSheet };
 
@@ -211,7 +285,7 @@ export const getReviewDetails = async (answerSheetId, userId) => {
             if (parsed && Array.isArray(parsed.strokes)) strokes = parsed.strokes;
           } catch (e) {}
         }
-        let textVal = (ans.recognizedText || ans.text || ans.answer_text || "").trim();
+        let textVal = (ans.verifiedText || ans.recognizedText || ans.text || ans.answer_text || "").trim();
         if (textVal.startsWith("Transcribed canvas response") || textVal.startsWith("Digitized canvas answer")) {
           textVal = "";
         }
@@ -223,6 +297,15 @@ export const getReviewDetails = async (answerSheetId, userId) => {
           text: textVal,
           answer_text: textVal,
           recognizedText: textVal,
+          original_ocr_text: ans.originalOcrText || ans.original_ocr_text || textVal,
+          suggested_corrected_text: ans.suggestedCorrectedText || ans.suggested_corrected_text || textVal,
+          verified_text: ans.verifiedText || ans.verified_text || "",
+          provider: ans.provider || "textract",
+          word_confidence: ans.wordConfidence || ans.word_confidence || [],
+          bounding_boxes: ans.boundingBoxes || ans.bounding_boxes || [],
+          source_image_reference: ans.sourceImageReference || ans.source_image_reference || "",
+          generated_ocr_image_reference: ans.generatedOcrImageReference || ans.generated_ocr_image_reference || "",
+          review_status: ans.ocrReviewStatus || ans.review_status || "PENDING_REVIEW",
           handwrittenData: ans.handwrittenData || "",
           strokes,
           page_number: ans.page_number || ans.pageNumber || 1,

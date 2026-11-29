@@ -13,56 +13,231 @@ import path from "path";
 
 import { execFile } from "child_process";
 import evaluationPipelineService from "./ai/evaluationPipeline.service.js";
+import { processDigitalExamHWRBackground } from "./studentExam.service.js";
+
+export const resolveLocalFilePath = (fileUrlOrPath) => {
+  if (!fileUrlOrPath) return "";
+  const rawStr = String(fileUrlOrPath).replace(/\\/g, "/");
+  if (fs.existsSync(rawStr) && fs.statSync(rawStr).isFile()) return path.resolve(rawStr);
+  const cleanRelative = rawStr.replace(/^[/\\]+/, "");
+  const baseName = path.basename(cleanRelative);
+  const candidates = [
+    path.resolve(process.cwd(), cleanRelative),
+    path.resolve(process.cwd(), "..", cleanRelative),
+    path.resolve(process.cwd(), "uploads", baseName),
+    path.resolve(process.cwd(), "server", "uploads", baseName),
+  ];
+  for (const cand of candidates) {
+    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+  }
+  return candidates[0];
+};
+
+const getAllowedFileRoots = () => [
+  path.resolve(process.cwd(), "uploads"),
+  path.resolve(process.cwd(), "server", "uploads"),
+  path.resolve(process.cwd(), "ocr-service", "storage", "answer-sheets"),
+  path.resolve(process.cwd(), "..", "ocr-service", "storage", "answer-sheets"),
+];
+
+export const isPathConfinedToAllowedRoots = (candidatePath) => {
+  if (!candidatePath) return false;
+  const resolved = path.resolve(candidatePath);
+  return getAllowedFileRoots().some(
+    (root) => resolved === root || resolved.startsWith(root + path.sep)
+  );
+};
+
+export const resolveSheetPageFileFromObj = (sheet, pageNumber = 1, type = "original") => {
+  if (!sheet) return null;
+  const pageIdx = Math.max(0, (Number(pageNumber) || 1) - 1);
+  const pageObj = Array.isArray(sheet.pages) ? sheet.pages[pageIdx] || sheet.pages[0] : null;
+
+  const candidates = [
+    type === "processed"
+      ? pageObj?.processedFileReference || pageObj?.processed_file_reference
+      : pageObj?.originalFileReference || pageObj?.original_file_reference,
+    pageObj?.originalFileReference,
+    pageObj?.original_file_reference,
+    sheet.localFilePath,
+    sheet.uploadedFileUrl,
+    sheet.documentReference,
+    sheet.originalImageReference,
+    sheet.uploadedFileName ? path.join("uploads", path.basename(sheet.uploadedFileName)) : null,
+  ].filter(Boolean);
+
+  const mimeMap = {
+    ".pdf": "application/pdf",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+  };
+
+  for (const cand of candidates) {
+    if (typeof cand === "string" && cand.startsWith("data:image/")) {
+      const m = cand.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (m) {
+        try {
+          const buf = Buffer.from(m[2], "base64");
+          if (buf.length > 0) {
+            return {
+              buffer: buf,
+              mimeType: m[1],
+            };
+          }
+        } catch (e) {}
+      }
+      continue;
+    }
+
+    const clean = String(cand).replace(/\\/g, "/").replace(/^[/]+/, "");
+    const baseName = path.basename(clean);
+    const possiblePaths = [
+      resolveLocalFilePath(cand),
+      path.resolve(process.cwd(), clean),
+      path.resolve(process.cwd(), "uploads", baseName),
+      path.resolve(process.cwd(), "server", "uploads", baseName),
+      path.resolve(process.cwd(), "ocr-service", "storage", "answer-sheets", clean),
+      path.resolve(process.cwd(), "..", "ocr-service", "storage", "answer-sheets", clean),
+    ];
+
+    for (const fullPath of possiblePaths) {
+      if (
+        fullPath &&
+        isPathConfinedToAllowedRoots(fullPath) &&
+        fs.existsSync(fullPath) &&
+        fs.statSync(fullPath).isFile()
+      ) {
+        const ext = path.extname(fullPath).toLowerCase();
+        return {
+          filePath: path.resolve(fullPath),
+          mimeType: mimeMap[ext] || sheet.fileType || "image/jpeg",
+        };
+      }
+    }
+  }
+
+  return null;
+};
 
 export const extractTextFromFile = (fileUrlOrPath) => {
   return new Promise((resolve) => {
     try {
       if (!fileUrlOrPath) return resolve([]);
-      let absolutePath = fileUrlOrPath;
-      if (!path.isAbsolute(fileUrlOrPath) || fileUrlOrPath.startsWith("/") || fileUrlOrPath.startsWith("\\")) {
-        const cleanRelative = fileUrlOrPath.replace(/^[/\\]+/, "");
-        if (fs.existsSync(path.join(process.cwd(), cleanRelative))) {
-          absolutePath = path.join(process.cwd(), cleanRelative);
-        } else if (fs.existsSync(path.join(process.cwd(), "..", cleanRelative))) {
-          absolutePath = path.join(process.cwd(), "..", cleanRelative);
-        } else {
-          absolutePath = path.join(process.cwd(), cleanRelative);
-        }
-      }
+      const absolutePath = resolveLocalFilePath(fileUrlOrPath);
       if (!fs.existsSync(absolutePath)) {
         logger.warn(`extractTextFromFile file not found at: ${absolutePath}`);
-        return resolve([]);
+        const errArr = [];
+        errArr.error = `Uploaded document not found at ${fileUrlOrPath}`;
+        return resolve(errArr);
       }
       let scriptPath = path.join(process.cwd(), "..", "ocr-service", "extract_file_text.py");
       if (!fs.existsSync(scriptPath)) {
         scriptPath = path.join(process.cwd(), "ocr-service", "extract_file_text.py");
       }
       const ocrDir = path.dirname(scriptPath);
-      execFile("python", [scriptPath, absolutePath], { timeout: 45000, env: { ...process.env, PYTHONPATH: ocrDir } }, (error, stdout) => {
-        if (error || !stdout) {
-          logger.warn(`extractTextFromFile script error for ${absolutePath}: ${error ? error.message : "no output"}`);
-          return resolve([]);
-        }
-        try {
-          const lines = stdout.split("\n");
-          for (const l of lines) {
-            const trimmed = l.trim();
-            if (trimmed.startsWith('{"success":')) {
-              const data = JSON.parse(trimmed);
-              const linesArr = data.lines || [];
-              linesArr.answers = data.answers || [];
-              linesArr.pages = data.pages || [];
-              return resolve(linesArr);
+      const pythonBin = process.platform === "win32" ? "python" : "python3";
+
+      const handleOutput = (error, stdout) => {
+        if (stdout) {
+          try {
+            const lines = stdout.split("\n");
+            for (const l of lines) {
+              const trimmed = l.trim();
+              if (trimmed.startsWith('{"success":')) {
+                const data = JSON.parse(trimmed);
+                if (data.success === false) {
+                  const errArr = [];
+                  errArr.error = data.error || "OCR processing failed";
+                  return resolve(errArr);
+                }
+                const linesArr = data.lines || (data.full_text ? data.full_text.split("\n") : data.text ? data.text.split("\n") : []);
+                linesArr.answers = data.answers || [];
+                linesArr.pages = data.pages || [];
+                linesArr.pages_meta = data.pages_meta || [];
+                linesArr.text = data.full_text || data.text || linesArr.join("\n");
+                linesArr.original_ocr_text = data.original_ocr_text || linesArr.text || "";
+                linesArr.suggested_corrected_text = data.suggested_corrected_text || linesArr.text || "";
+                linesArr.confidence = data.confidence ?? 0.94;
+                linesArr.provider = data.provider || process.env.HWR_PROVIDER || "textract";
+                linesArr.word_confidence = data.word_confidence || [];
+                linesArr.bounding_boxes = data.bounding_boxes || [];
+                return resolve(linesArr);
+              }
             }
+          } catch (e) {
+            logger.warn(`extractTextFromFile parse error: ${e.message}`);
           }
-        } catch (e) {
-          logger.warn(`extractTextFromFile parse error: ${e.message}`);
+        }
+        if (error) {
+          logger.warn(`extractTextFromFile script error for ${absolutePath}: ${error.message}`);
         }
         return resolve([]);
-      });
+      };
+
+      execFile(
+        pythonBin,
+        [scriptPath, absolutePath],
+        { timeout: 60000, env: { ...process.env, PYTHONPATH: ocrDir } },
+        (error, stdout) => {
+          if (error && !stdout && pythonBin === "python3") {
+            execFile(
+              "python",
+              [scriptPath, absolutePath],
+              { timeout: 60000, env: { ...process.env, PYTHONPATH: ocrDir } },
+              handleOutput
+            );
+            return;
+          }
+          handleOutput(error, stdout);
+        }
+      );
     } catch (err) {
       logger.error(`extractTextFromFile exception: ${err.message}`);
       return resolve([]);
+    }
+  });
+};
+
+export const recognizeStrokesViaCli = (payload) => {
+  return new Promise((resolve) => {
+    try {
+      let scriptPath = path.join(process.cwd(), "..", "ocr-service", "recognize_strokes_cli.py");
+      if (!fs.existsSync(scriptPath)) {
+        scriptPath = path.join(process.cwd(), "ocr-service", "recognize_strokes_cli.py");
+      }
+      const ocrDir = path.dirname(scriptPath);
+      const pythonBin = process.platform === "win32" ? "python" : "python3";
+      const child = execFile(
+        pythonBin,
+        [scriptPath],
+        { timeout: 30000, env: { ...process.env, PYTHONPATH: ocrDir } },
+        (error, stdout) => {
+          if (stdout) {
+            try {
+              const lines = stdout.trim().split("\n");
+              const lastLine = lines[lines.length - 1].trim();
+              const parsed = JSON.parse(lastLine);
+              return resolve(parsed);
+            } catch (e) {
+              logger.warn(`recognizeStrokesViaCli parse error: ${e.message}`);
+            }
+          }
+          return resolve({
+            success: false,
+            error: error ? error.message : "Failed to recognize handwriting strokes",
+          });
+        }
+      );
+      if (child.stdin) {
+        child.stdin.write(JSON.stringify(payload || {}));
+        child.stdin.end();
+      }
+    } catch (err) {
+      return resolve({ success: false, error: err.message });
     }
   });
 };
@@ -100,17 +275,25 @@ export const createAnswerSheet = async (data, userId) => {
 export const getAnswerSheetById = async (id, userId, userRole) => {
   const query = mongoose.Types.ObjectId.isValid(id)
     ? { _id: id, isDeleted: false }
-    : { $or: [{ _id: id }, { fastapiSheetId: id }], isDeleted: false };
+    : { fastapiSheetId: id, isDeleted: false };
 
   let answerSheet;
   try {
     answerSheet = await AnswerSheet.findOne(query)
       .populate("student", "name email rollNo department semester")
       .populate("subject", "name code semester")
-      .populate("exam", "title examType totalMarks duration")
+      .populate("exam", "title examType totalMarks duration questions")
       .populate("createdBy", "name email")
       .populate("updatedBy", "name email");
   } catch (err) {
+    if (
+      mongoose.connection.readyState !== 1 ||
+      err?.name?.includes("Mongo") ||
+      err?.name?.includes("Mongoose") ||
+      err?.message?.includes("buffering timed out")
+    ) {
+      throw err;
+    }
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Answer sheet not found");
   }
 
@@ -147,7 +330,7 @@ export const getAnswerSheetById = async (id, userId, userRole) => {
             if (parsed && Array.isArray(parsed.strokes)) strokes = parsed.strokes;
           } catch (e) {}
         }
-        let textVal = (ans.recognizedText || ans.text || ans.answer_text || "").trim();
+        let textVal = (ans.verifiedText || ans.recognizedText || ans.text || ans.answer_text || "").trim();
         if (textVal.startsWith("Transcribed canvas response") || textVal.startsWith("Digitized canvas answer")) {
           textVal = "";
         }
@@ -159,6 +342,14 @@ export const getAnswerSheetById = async (id, userId, userRole) => {
           text: textVal,
           answer_text: textVal,
           recognizedText: textVal,
+          original_ocr_text: ans.originalOcrText || ans.original_ocr_text || textVal,
+          suggested_corrected_text: ans.suggestedCorrectedText || ans.suggested_corrected_text || textVal,
+          verified_text: ans.verifiedText || ans.verified_text || "",
+          word_confidence: ans.wordConfidence || ans.word_confidence || [],
+          bounding_boxes: ans.boundingBoxes || ans.bounding_boxes || [],
+          source_image_reference: ans.sourceImageReference || ans.source_image_reference || "",
+          generated_ocr_image_reference: ans.generatedOcrImageReference || ans.generated_ocr_image_reference || "",
+          review_status: ans.ocrReviewStatus || ans.review_status || "PENDING_REVIEW",
           handwrittenData: ans.handwrittenData || "",
           strokes,
           page_number: ans.page_number || ans.pageNumber || 1,
@@ -390,6 +581,19 @@ export const getAnswerSheetById = async (id, userId, userRole) => {
       if (sheetObj.percentage !== undefined) {
         sheetObj.grade = sheetObj.percentage >= 90 ? "A+" : sheetObj.percentage >= 80 ? "A" : sheetObj.percentage >= 70 ? "B" : sheetObj.percentage >= 60 ? "C" : sheetObj.percentage >= 50 ? "D" : sheetObj.percentage >= 40 ? "E" : "F";
       }
+    } else if (sheetObj.processingStatus === "completed" && sheetObj.ocrStatus === "completed") {
+      const evStat = (sheetObj.evaluationStatus || "READY_FOR_EVALUATION").toUpperCase();
+      if (evStat === "READY_FOR_EVALUATION" && Array.isArray(sheetObj.answers) && sheetObj.answers.length > 0) {
+        const ownerId = sheetObj.student?._id || sheetObj.student || userId;
+        evaluationPipelineService.queueEvaluation(sheetObj._id, ownerId).catch((err) => {
+          if (err.message === "ANSWER_KEY_NOT_FOUND") {
+            AnswerSheet.findByIdAndUpdate(sheetObj._id, {
+              evaluationStatus: "AWAITING_ANSWER_KEY",
+              evaluationCurrentStep: "Waiting for an approved answer key",
+            }).catch(() => {});
+          }
+        });
+      }
     }
   } catch (evalLookupErr) {
     logger.warn(`Could not lookup evaluation for sheet ${answerSheet._id}: ${evalLookupErr.message}`);
@@ -401,6 +605,11 @@ export const getAnswerSheetById = async (id, userId, userRole) => {
 export const getDigitalAnswers = async (id, userId, userRole) => {
   const sheet = await getAnswerSheetById(id, userId, userRole);
   return sheet.digital_answers || [];
+};
+
+export const getAnswerSheetPageFile = async (id, pageNumber, type, userId, userRole) => {
+  const sheet = await getAnswerSheetById(id, userId, userRole);
+  return resolveSheetPageFileFromObj(sheet, pageNumber, type);
 };
 
 export const getAllAnswerSheets = async (query = {}, userId, userRole) => {
@@ -424,23 +633,62 @@ export const getAllAnswerSheets = async (query = {}, userId, userRole) => {
     mongoQuery.$nor = [
       { submissionStatus: "Started", submissionType: "DIGITAL", answers: { $size: 0 } }
     ];
-  } else if (student) {
-    mongoQuery.student = student;
+  } else if (userRole === ROLES.FACULTY && userId) {
+    const facultySubjects = await Subject.find({ faculty: userId, isDeleted: false }).select("_id");
+    const subjectIds = facultySubjects.map((s) => s._id);
+    const facultyExams = await Exam.find({
+      $or: [{ createdBy: userId }, { subject: { $in: subjectIds } }],
+      isDeleted: false,
+    }).select("_id");
+    const examIds = facultyExams.map((e) => e._id);
+    const allowedExamIdStrs = new Set(examIds.map((id) => id.toString()));
+
+    if (exam && typeof exam === "string") {
+      if (!allowedExamIdStrs.has(exam)) {
+        return {
+          data: [],
+          pagination: { total: 0, page: Number(page), limit: Number(limit), totalPages: 0 },
+        };
+      }
+      mongoQuery.exam = exam;
+    } else {
+      mongoQuery.exam = { $in: examIds };
+    }
+    if (student && typeof student === "string") {
+      mongoQuery.student = student;
+    }
+  } else {
+    if (student && typeof student === "string") {
+      mongoQuery.student = student;
+    }
+    if (exam && typeof exam === "string") {
+      mongoQuery.exam = exam;
+    }
   }
 
-  if (subject) {
+  if (subject && typeof subject === "string") {
     mongoQuery.subject = subject;
   }
 
-  if (exam) {
-    mongoQuery.exam = exam;
-  }
-
-  if (submissionStatus) {
+  if (submissionStatus && typeof submissionStatus === "string") {
     mongoQuery.submissionStatus = submissionStatus;
   }
 
-  Object.assign(mongoQuery, filters);
+  if (filters.ocrStatus && typeof filters.ocrStatus === "string") {
+    mongoQuery.ocrStatus = filters.ocrStatus;
+  }
+  if (filters.processingStatus && typeof filters.processingStatus === "string") {
+    mongoQuery.processingStatus = filters.processingStatus;
+  }
+  if (filters.evaluationStatus && typeof filters.evaluationStatus === "string") {
+    mongoQuery.evaluationStatus = filters.evaluationStatus;
+  }
+  if (filters.reviewStatus && typeof filters.reviewStatus === "string") {
+    mongoQuery.reviewStatus = filters.reviewStatus;
+  }
+  if (filters.submissionType && typeof filters.submissionType === "string") {
+    mongoQuery.submissionType = filters.submissionType;
+  }
 
   const skip = (Number(page) - 1) * Number(limit);
   const limitNum = Number(limit);
@@ -465,8 +713,67 @@ export const getAllAnswerSheets = async (query = {}, userId, userRole) => {
   }).lean();
 
   const formattedData = data.map((sheet) => {
+    const isUpload = sheet.submissionType === "UPLOAD" || sheet.submissionType === "pdf_upload";
     if (!sheet.uploadedFileName) {
-      sheet.uploadedFileName = sheet.submissionType === "UPLOAD" ? "Uploaded Scan" : "Digital Slate Submission";
+      sheet.uploadedFileName = isUpload ? "Uploaded Scan" : "Digital Slate Submission";
+    }
+
+    sheet.submissionId = sheet._id;
+    sheet.studentId = sheet.student?._id || sheet.student;
+    sheet.examId = sheet.exam?._id || sheet.exam;
+    sheet.documentReference = sheet.documentReference || sheet.uploadedFileUrl || "";
+    sheet.ocrProvider =
+      sheet.ocrProvider ||
+      (Array.isArray(sheet.answers) && sheet.answers.find((a) => a?.provider)?.provider) ||
+      (Array.isArray(sheet.digital_answers) && sheet.digital_answers.find((a) => a?.provider)?.provider) ||
+      process.env.HWR_PROVIDER ||
+      "textract";
+
+    if (!sheet.digitizedText && sheet.extractedText) {
+      sheet.digitizedText = sheet.extractedText;
+    } else if (!sheet.extractedText && sheet.digitizedText) {
+      sheet.extractedText = sheet.digitizedText;
+    }
+    if (!sheet.originalOcrText && (sheet.extractedText || sheet.digitizedText)) {
+      sheet.originalOcrText = sheet.extractedText || sheet.digitizedText;
+    }
+
+    if (!Array.isArray(sheet.questionWiseAnswers) || sheet.questionWiseAnswers.length === 0) {
+      if (Array.isArray(sheet.digital_answers) && sheet.digital_answers.length > 0) {
+        sheet.questionWiseAnswers = sheet.digital_answers.map((da, idx) => ({
+          questionNumber: String(da.question_number || da.normalized_question_number || idx + 1).replace(/^Q/i, ""),
+          questionId: da.question_id,
+          digitizedText: da.verified_text || da.text || da.answer_text || da.recognizedText || "",
+          originalOcrText: da.original_ocr_text || da.originalOcrText || da.text || da.answer_text || "",
+          confidence: da.confidence ?? 0.94,
+          provider: da.provider || sheet.ocrProvider,
+          pageNumber: da.page_number || 1,
+        }));
+      } else if (Array.isArray(sheet.answers) && sheet.answers.length > 0) {
+        sheet.questionWiseAnswers = sheet.answers.map((ans, idx) => ({
+          questionNumber: String(idx + 1),
+          questionId: ans.questionId,
+          digitizedText: ans.verifiedText || ans.recognizedText || "",
+          originalOcrText: ans.originalOcrText || ans.recognizedText || "",
+          confidence: ans.confidence ?? 0.94,
+          provider: ans.provider || sheet.ocrProvider,
+          pageNumber: ans.pageNumber || 1,
+        }));
+      } else {
+        sheet.questionWiseAnswers = [];
+      }
+    }
+
+    if (!sheet.digitizedText && sheet.questionWiseAnswers.length > 0) {
+      const joined = sheet.questionWiseAnswers
+        .filter((qa) => qa.digitizedText && qa.digitizedText.trim())
+        .map((qa) => `Q${qa.questionNumber}: ${qa.digitizedText}`)
+        .join("\n\n");
+      if (joined) {
+        sheet.digitizedText = joined;
+        sheet.extractedText = joined;
+        if (!sheet.originalOcrText) sheet.originalOcrText = joined;
+      }
     }
 
     const matchingEval = evaluations.find(
@@ -491,6 +798,36 @@ export const getAllAnswerSheets = async (query = {}, userId, userRole) => {
       sheet.percentage = sheet.evaluationSummary.percentage;
       if (sheet.percentage !== undefined) {
         sheet.grade = sheet.percentage >= 90 ? "A+" : sheet.percentage >= 80 ? "A" : sheet.percentage >= 70 ? "B" : sheet.percentage >= 60 ? "C" : sheet.percentage >= 50 ? "D" : sheet.percentage >= 40 ? "E" : "F";
+      }
+    } else {
+      // Self-heal submitted digital sheets stuck in "uploaded" state
+      const isSubmittedDigital =
+        sheet.submissionType === "DIGITAL" &&
+        ["Submitted", "Pending AI Evaluation", "Faculty Review", "Completed"].includes(sheet.submissionStatus) &&
+        sheet.processingStatus === "uploaded";
+
+      if (isSubmittedDigital) {
+        const ownerId = sheet.student?._id || sheet.student || userId;
+        processDigitalExamHWRBackground(sheet._id, ownerId, ownerId).catch((err) => {
+          logger.warn(`Auto-recovery HWR failed for stuck digital sheet ${sheet._id}: ${err.message}`);
+        });
+      } else if (
+        sheet.processingStatus === "completed" &&
+        sheet.ocrStatus === "completed" &&
+        (sheet.evaluationStatus === "READY_FOR_EVALUATION" || !sheet.evaluationStatus) &&
+        Array.isArray(sheet.answers) &&
+        sheet.answers.length > 0
+      ) {
+        // Self-heal completed OCR sheets where evaluation was never queued
+        const ownerId = sheet.student?._id || sheet.student || userId;
+        evaluationPipelineService.queueEvaluation(sheet._id, ownerId).catch((evalErr) => {
+          if (evalErr.message === "ANSWER_KEY_NOT_FOUND") {
+            AnswerSheet.findByIdAndUpdate(sheet._id, {
+              evaluationStatus: "AWAITING_ANSWER_KEY",
+              evaluationCurrentStep: "Waiting for an approved answer key",
+            }).catch(() => {});
+          }
+        });
       }
     }
     return sheet;
@@ -667,8 +1004,12 @@ export const retryAnswerSheet = async (answerSheetId, userId) => {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Answer sheet not found");
   }
 
-  // Verify ownership
-  if (answerSheet.facultyId && answerSheet.facultyId.toString() !== userId.toString()) {
+  // Verify ownership (student owner or faculty owner)
+  const isStudentOwner =
+    answerSheet.student && answerSheet.student.toString() === userId.toString();
+  const isFacultyOwner =
+    answerSheet.facultyId && answerSheet.facultyId.toString() === userId.toString();
+  if (!isStudentOwner && answerSheet.facultyId && !isFacultyOwner) {
     throw new ApiError(STATUS_CODES.FORBIDDEN, "You do not own this answer sheet");
   }
 
@@ -677,19 +1018,40 @@ export const retryAnswerSheet = async (answerSheetId, userId) => {
     throw new ApiError(STATUS_CODES.BAD_REQUEST, "Answer sheet is already processing");
   }
 
-  const filePath = answerSheet.uploadedFileUrl;
-  if (!filePath || !fs.existsSync(filePath)) {
+  const isDigitalSubmission =
+    answerSheet.submissionType === "DIGITAL" ||
+    answerSheet.submissionType === "digital_handwriting" ||
+    (!answerSheet.uploadedFileUrl && Array.isArray(answerSheet.answers) && answerSheet.answers.length > 0);
+
+  if (isDigitalSubmission) {
+    answerSheet.processingStatus = "processing";
+    answerSheet.ocrStatus = "processing";
+    answerSheet.uploadStatus = "HWR Processing";
+    answerSheet.errorMessage = undefined;
+    answerSheet.updatedBy = userId;
+    await answerSheet.save();
+
+    const { processDigitalExamHWRBackground } = await import("./studentExam.service.js");
+    processDigitalExamHWRBackground(answerSheet._id, answerSheet.student, userId).catch((err) =>
+      logger.error(`Background Digital HWR Retry failed for sheet ${answerSheet._id}: ${err.message}`)
+    );
+    return answerSheet;
+  }
+
+  const resolvedFilePath = resolveLocalFilePath(answerSheet.uploadedFileUrl || answerSheet.documentReference);
+  if (!resolvedFilePath || !fs.existsSync(resolvedFilePath)) {
     throw new ApiError(
       STATUS_CODES.BAD_REQUEST,
       "Original file is missing from server storage, please re-upload"
     );
   }
 
-  const fileBuffer = fs.readFileSync(filePath);
+  const fileBuffer = fs.readFileSync(resolvedFilePath);
 
   answerSheet.processingStatus = "processing";
   answerSheet.ocrStatus = "processing";
   answerSheet.segmentationStatus = "processing";
+  answerSheet.uploadStatus = "HWR Processing";
   answerSheet.errorMessage = undefined;
   answerSheet.updatedBy = userId;
   await answerSheet.save();
@@ -753,7 +1115,23 @@ export const uploadAnswerSheets = async (examId, files, studentIdentifier, userI
         isDeleted: false,
       });
 
-      const normalizedFilePath = file.path ? file.path.replace(/\\/g, "/") : "";
+      const normalizedFilePath = file.filename
+        ? `/uploads/${file.filename}`
+        : file.path
+        ? `/uploads/${file.path.replace(/\\/g, "/").split("/").pop()}`
+        : "";
+      const defaultProvider = (process.env.HWR_PROVIDER || "textract").toLowerCase();
+      const initialPages = normalizedFilePath
+        ? [
+            {
+              pageNumber: 1,
+              originalFileReference: normalizedFilePath,
+              processedFileReference: normalizedFilePath,
+              processingStatus: "UPLOADED",
+              provider: defaultProvider,
+            },
+          ]
+        : [];
       if (!answerSheet) {
         answerSheet = await AnswerSheet.create({
           student: student._id,
@@ -762,9 +1140,13 @@ export const uploadAnswerSheets = async (examId, files, studentIdentifier, userI
           facultyId: userId,
           submissionType: "UPLOAD",
           uploadedFileName: file.originalname,
-          uploadedFileUrl: normalizedFilePath, // Store normalized local uploaded path
+          uploadedFileUrl: normalizedFilePath,
+          documentReference: normalizedFilePath,
+          originalImageReference: normalizedFilePath,
+          ocrProvider: defaultProvider,
           fileType: file.mimetype,
           fileSize: file.size,
+          pages: initialPages,
           uploadStatus: "Uploaded",
           processingStatus: "uploaded",
           ocrStatus: "pending",
@@ -777,8 +1159,11 @@ export const uploadAnswerSheets = async (examId, files, studentIdentifier, userI
       } else {
         answerSheet.uploadedFileName = file.originalname;
         answerSheet.uploadedFileUrl = normalizedFilePath;
+        answerSheet.documentReference = normalizedFilePath;
+        answerSheet.originalImageReference = normalizedFilePath;
         answerSheet.fileType = file.mimetype;
         answerSheet.fileSize = file.size;
+        answerSheet.pages = initialPages;
         answerSheet.uploadStatus = "Uploaded";
         answerSheet.processingStatus = "uploaded";
         answerSheet.ocrStatus = "pending";
@@ -831,204 +1216,485 @@ export const processAnswerSheetBackground = async (
     const answerSheet = await AnswerSheet.findById(sheetId);
     if (!answerSheet) return;
 
+    const configuredProvider = (process.env.HWR_PROVIDER || "textract").toLowerCase().trim();
+    const resolvedDiskPath = resolveLocalFilePath(
+      answerSheet.uploadedFileUrl || answerSheet.documentReference || answerSheet.originalImageReference
+    );
+
+    let effectiveBuffer = Buffer.isBuffer(fileBuffer) ? fileBuffer : Buffer.alloc(0);
+    if (effectiveBuffer.length === 0 && resolvedDiskPath && fs.existsSync(resolvedDiskPath)) {
+      effectiveBuffer = fs.readFileSync(resolvedDiskPath);
+    }
+
+    // Ensure at least Page 1 points to the uploaded original source file even if OCR subsequently fails
+    if ((!Array.isArray(answerSheet.pages) || answerSheet.pages.length === 0) && answerSheet.uploadedFileUrl) {
+      answerSheet.pages = [
+        {
+          pageNumber: 1,
+          originalFileReference: answerSheet.uploadedFileUrl,
+          processedFileReference: answerSheet.uploadedFileUrl,
+          processingStatus: "UPLOADED",
+          provider: configuredProvider,
+        },
+      ];
+    }
+
     answerSheet.processingStatus = "processing";
     answerSheet.ocrStatus = "processing";
     answerSheet.segmentationStatus = "processing";
+    answerSheet.uploadStatus = "HWR Processing";
+    answerSheet.ocrProvider = configuredProvider;
     await answerSheet.save();
 
-    const ocrBaseUrl = process.env.OCR_SERVICE_URL || "http://127.0.0.1:8000";
-    const uvicornUrl = `${ocrBaseUrl}/api/v1/student/answer-sheets`;
-    const formData = new FormData();
-    const blob = new Blob([fileBuffer], { type: mimeType });
-    formData.append("file", blob, originalName);
-    formData.append("exam_id", examId);
-    formData.append("sheet_id", sheetId.toString());
+    logger.info(
+      `[Pipeline][Ingest] Starting OCR pipeline for sheet=${sheetId}, file="${originalName}", mime="${mimeType}", bytes=${effectiveBuffer.length}, diskPath="${resolvedDiskPath}", provider="${configuredProvider}"`
+    );
 
-    const response = await fetch(uvicornUrl, {
-      method: "POST",
-      headers: {
-        "X-User-Id": studentId.toString(),
-        "X-User-Role": "student",
-      },
-      body: formData,
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Uvicorn returned status ${response.status}: ${errorText}`);
+    if (effectiveBuffer.length === 0) {
+      throw new Error(
+        `Uploaded file bytes are empty or missing on disk for "${originalName}" (${answerSheet.uploadedFileUrl || "no file URL"}).`
+      );
     }
 
-    const ocrResult = await response.json();
-    if (!ocrResult.success || !ocrResult.data) {
-      throw new Error(ocrResult.message || "Failed to process in python service");
-    }
-
-    const initialSheet = ocrResult.data;
-    const fastapiSheetId = initialSheet.id || sheetId.toString();
-
-    // Poll Python FastAPI service until processing_status becomes COMPLETED or FAILED
     let processedSheet = null;
-    let attempts = 0;
-    const maxAttempts = 30;
+    let fastApiTerminalError = null;
+    const ocrBaseUrl = process.env.OCR_SERVICE_URL || "http://127.0.0.1:8000";
 
-    while (attempts < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      attempts++;
+    try {
+      const uvicornUrl = `${ocrBaseUrl}/api/v1/student/answer-sheets`;
+      const formData = new FormData();
+      const blob = new Blob([effectiveBuffer], { type: mimeType || "application/octet-stream" });
+      formData.append("file", blob, originalName);
+      formData.append("exam_id", String(examId));
+      formData.append("sheet_id", sheetId.toString());
 
-      try {
-        const pollRes = await fetch(`${ocrBaseUrl}/api/v1/student/answer-sheets/${fastapiSheetId}`, {
-          headers: {
-            "X-User-Id": studentId.toString(),
-            "X-User-Role": "student",
-          },
-        });
+      logger.info(`[Pipeline][FastAPI] POST ${uvicornUrl} (sheet=${sheetId}, bytes=${effectiveBuffer.length})`);
+      const response = await fetch(uvicornUrl, {
+        method: "POST",
+        headers: {
+          "X-User-Id": studentId.toString(),
+          "X-User-Role": "student",
+        },
+        body: formData,
+      });
 
-        if (pollRes.ok) {
-          const pollJson = await pollRes.json();
-          if (pollJson.success && pollJson.data) {
-            const status = pollJson.data.processing_status;
-            if (status === "COMPLETED" || status === "completed") {
-              processedSheet = pollJson.data;
-              break;
-            } else if (status === "FAILED" || status === "failed") {
-              throw new Error(pollJson.data.error_message || "Python service processing failed.");
+      if (response.ok) {
+        const ocrResult = await response.json();
+        if (ocrResult.success && ocrResult.data) {
+          const initialSheet = ocrResult.data;
+          const fastapiSheetId = initialSheet.id || sheetId.toString();
+
+          answerSheet.fastapiSheetId = fastapiSheetId;
+          await answerSheet.save().catch(() => {});
+          logger.info(`[Pipeline][FastAPI] Enqueued sheet=${sheetId} as fastapiSheetId=${fastapiSheetId}`);
+
+          let attempts = 0;
+          const maxAttempts = 45;
+          while (attempts < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            attempts++;
+            let pollJson = null;
+            try {
+              const pollRes = await fetch(
+                `${ocrBaseUrl}/api/v1/student/answer-sheets/${fastapiSheetId}`,
+                {
+                  headers: {
+                    "X-User-Id": studentId.toString(),
+                    "X-User-Role": "student",
+                  },
+                }
+              );
+              if (pollRes.ok) {
+                pollJson = await pollRes.json();
+              }
+            } catch (pollErr) {
+              logger.warn(
+                `[Pipeline][FastAPI] Poll attempt ${attempts}/${maxAttempts} for ${fastapiSheetId} failed: ${pollErr.message}`
+              );
+              continue;
+            }
+
+            if (pollJson?.success && pollJson?.data) {
+              const status = String(pollJson.data.processing_status || "").toUpperCase();
+              if (status === "COMPLETED" || status === "PARTIAL") {
+                processedSheet = pollJson.data;
+                logger.info(
+                  `[Pipeline][FastAPI] Completed sheet=${sheetId} (fastapiId=${fastapiSheetId}, status=${status}, pages=${(processedSheet.pages || []).length}, answers=${(processedSheet.digital_answers || []).length})`
+                );
+                break;
+              } else if (status === "FAILED") {
+                fastApiTerminalError =
+                  pollJson.data.error_message ||
+                  pollJson.data.error_details ||
+                  "FastAPI OCR processing failed.";
+                logger.error(
+                  `[Pipeline][FastAPI] Terminal FAILED for sheet=${sheetId} (fastapiId=${fastapiSheetId}): ${fastApiTerminalError}`
+                );
+                break;
+              }
             }
           }
+
+          if (!processedSheet && !fastApiTerminalError && initialSheet.pages && initialSheet.pages.length > 0) {
+            processedSheet = initialSheet;
+          }
         }
-      } catch (pollErr) {
-        logger.warn(`Poll attempt ${attempts} for ${fastapiSheetId} encountered error: ${pollErr.message}`);
+      } else {
+        const errBody = await response.text().catch(() => "");
+        logger.warn(
+          `[Pipeline][FastAPI] Upload endpoint ${uvicornUrl} returned HTTP ${response.status}: ${errBody.slice(0, 300)}. Falling back to direct Python OCR extraction.`
+        );
       }
+    } catch (fastApiErr) {
+      logger.info(
+        `[Pipeline][FastAPI] Service at ${ocrBaseUrl} unavailable (${fastApiErr.message}), falling back to direct Python OCR extraction.`
+      );
+    }
+
+    if (!processedSheet && fastApiTerminalError) {
+      throw new Error(fastApiTerminalError);
     }
 
     if (!processedSheet) {
-      // Fallback: Check if initial response contained pages/answers directly
-      if (initialSheet.pages && initialSheet.pages.length > 0) {
-        processedSheet = initialSheet;
-      } else {
-        logger.warn(`FastAPI polling timed out for ${fastapiSheetId}, running direct file text extraction.`);
-        const fallbackLines = await extractTextFromFile(answerSheet.uploadedFileUrl);
-        const mappedDigital = (fallbackLines.answers && fallbackLines.answers.length > 0)
+      logger.info(
+        `[Pipeline][DirectOCR] Executing extract_file_text.py for sheet=${sheetId} path="${resolvedDiskPath}"`
+      );
+      const fallbackLines = await extractTextFromFile(
+        resolvedDiskPath || answerSheet.uploadedFileUrl || answerSheet.documentReference
+      );
+      if (fallbackLines.error) {
+        logger.error(`[Pipeline][DirectOCR] Extraction failed for sheet=${sheetId}: ${fallbackLines.error}`);
+        throw new Error(fallbackLines.error);
+      }
+
+      const activeProv = fallbackLines.provider || configuredProvider;
+      const mappedDigital =
+        fallbackLines.answers && fallbackLines.answers.length > 0
           ? fallbackLines.answers.map((a, idx) => ({
-              question_number: String(a.question_number || a.normalized_question_number || idx + 1).replace(/^Q/i, ""),
+              question_number: String(
+                a.question_number || a.normalized_question_number || idx + 1
+              ).replace(/^Q/i, ""),
               text: (a.answer_text || a.text || "").trim(),
               answer_text: (a.answer_text || a.text || "").trim(),
-              confidence: a.confidence ?? 1.0,
-              page_number: a.page_number || idx + 1
+              original_ocr_text: (a.original_ocr_text || a.answer_text || a.text || "").trim(),
+              suggested_corrected_text: (
+                a.suggested_corrected_text ||
+                a.answer_text ||
+                a.text ||
+                ""
+              ).trim(),
+              provider: a.provider || activeProv,
+              confidence: a.confidence ?? 0.94,
+              word_confidence: a.word_confidence || fallbackLines.word_confidence || [],
+              bounding_boxes: a.bounding_boxes || fallbackLines.bounding_boxes || [],
+              review_status: a.review_status || ((a.confidence ?? 0.94) >= 0.85 ? "AUTO_VERIFIED" : "PENDING_REVIEW"),
+              manual_correction_status: a.manual_correction_status || "UNMODIFIED",
+              page_number: a.page_number || idx + 1,
             }))
-          : (fallbackLines.pages && fallbackLines.pages.length > 0)
+          : fallbackLines.pages && fallbackLines.pages.length > 0
           ? fallbackLines.pages.map((pText, idx) => ({
               question_number: String(idx + 1),
               text: pText.trim(),
               answer_text: pText.trim(),
-              confidence: 1.0,
-              page_number: idx + 1
+              original_ocr_text: pText.trim(),
+              suggested_corrected_text: pText.trim(),
+              provider: activeProv,
+              confidence: 0.94,
+              page_number: idx + 1,
             }))
-          : [{
-              question_number: "1",
-              text: (fallbackLines || []).join("\n").trim(),
-              answer_text: (fallbackLines || []).join("\n").trim(),
-              confidence: 1.0,
-              page_number: 1
-            }];
+          : (fallbackLines || []).join("\n").trim().length > 0
+          ? [
+              {
+                question_number: "1",
+                text: (fallbackLines || []).join("\n").trim(),
+                answer_text: (fallbackLines || []).join("\n").trim(),
+                original_ocr_text: (fallbackLines || []).join("\n").trim(),
+                suggested_corrected_text: (fallbackLines || []).join("\n").trim(),
+                provider: activeProv,
+                confidence: 0.94,
+                page_number: 1,
+              },
+            ]
+          : [];
 
-        processedSheet = {
-          pages: (fallbackLines.pages && fallbackLines.pages.length > 0)
-            ? fallbackLines.pages.map((_, pIdx) => ({ page_number: pIdx + 1, original_file_reference: "source", processing_status: "PROCESSED" }))
-            : [{ page_number: 1, original_file_reference: "source", processing_status: "PROCESSED" }],
-          digital_answers: mappedDigital
-        };
+      if (mappedDigital.length === 0) {
+        throw new Error(
+          "OCR failed: No readable text or handwriting strokes could be extracted from the uploaded file."
+        );
       }
+
+      processedSheet = {
+        provider: activeProv,
+        pages:
+          fallbackLines.pages_meta && fallbackLines.pages_meta.length > 0
+            ? fallbackLines.pages_meta.map((pm) => ({
+                page_number: pm.page_number || 1,
+                original_file_reference: answerSheet.uploadedFileUrl || "source",
+                processing_status: "COMPLETED",
+                raw_text: pm.raw_text || "",
+                original_ocr_text: pm.original_ocr_text || pm.raw_text || "",
+                suggested_corrected_text: pm.suggested_corrected_text || pm.raw_text || "",
+                confidence: pm.confidence ?? 0.94,
+                provider: pm.provider || activeProv,
+                word_confidence: pm.word_confidence || fallbackLines.word_confidence || [],
+                bounding_boxes: pm.bounding_boxes || fallbackLines.bounding_boxes || [],
+                text_layer_type: pm.text_layer_type || "MIXED",
+                review_status: pm.review_status || "PENDING_REVIEW",
+                manual_correction_status: pm.manual_correction_status || "UNMODIFIED",
+              }))
+            : fallbackLines.pages && fallbackLines.pages.length > 0
+            ? fallbackLines.pages.map((pText, pIdx) => ({
+                page_number: pIdx + 1,
+                original_file_reference: answerSheet.uploadedFileUrl || "source",
+                processing_status: "COMPLETED",
+                raw_text: pText,
+                original_ocr_text: pText,
+                suggested_corrected_text: pText,
+                confidence: 0.94,
+                provider: activeProv,
+              }))
+            : [
+                {
+                  page_number: 1,
+                  original_file_reference: answerSheet.uploadedFileUrl || "source",
+                  processing_status: "COMPLETED",
+                  raw_text: mappedDigital.map((d) => d.text).join("\n"),
+                  original_ocr_text: mappedDigital.map((d) => d.original_ocr_text).join("\n"),
+                  suggested_corrected_text: mappedDigital.map((d) => d.text).join("\n"),
+                  confidence: 0.94,
+                  provider: activeProv,
+                },
+              ],
+        digital_answers: mappedDigital,
+      };
     }
 
     const { pages, digital_answers } = processedSheet;
+    const activeProvider =
+      processedSheet.provider ||
+      (Array.isArray(digital_answers) && digital_answers[0]?.provider) ||
+      configuredProvider;
 
     const exam = await Exam.findById(examId);
-    if (!exam) {
-      throw new Error("Exam not found during processing map");
-    }
 
     const answers = [];
+    const enrichedDigitalAnswers = [];
+    const questionWiseAnswers = [];
     const rawTextParts = [];
+    const origTextParts = [];
 
     if (digital_answers && Array.isArray(digital_answers)) {
       for (let idx = 0; idx < digital_answers.length; idx++) {
         const ans = digital_answers[idx];
-        const qNum = parseInt(String(ans.question_number || "").replace(/\D/g, ""), 10);
-        let questionId = null;
-        if (!isNaN(qNum) && qNum > 0 && exam.questions && qNum <= exam.questions.length) {
-          questionId = exam.questions[qNum - 1]._id;
-        } else if (exam.questions && exam.questions[idx]) {
-          questionId = exam.questions[idx]._id;
-        } else if (exam.questions && exam.questions[0]) {
-          questionId = exam.questions[0]._id;
-        } else {
-          questionId = new mongoose.Types.ObjectId();
+        const qNumStr = String(ans.question_number || idx + 1).replace(/^Q/i, "");
+        const qNum = parseInt(qNumStr.replace(/\D/g, ""), 10);
+        let matchedExamQ = null;
+        if (exam && Array.isArray(exam.questions)) {
+          matchedExamQ =
+            exam.questions.find((q) => Number(q.questionNumber) === qNum) ||
+            (!isNaN(qNum) && qNum > 0 && qNum <= exam.questions.length ? exam.questions[qNum - 1] : null) ||
+            exam.questions[idx] ||
+            null;
         }
+        const questionId = matchedExamQ?._id || new mongoose.Types.ObjectId();
 
-        const recognizedText = ans.text ?? ans.answer_text ?? ans.recognizedText ?? "";
+        const recognizedText = (ans.text ?? ans.answer_text ?? ans.recognizedText ?? "").trim();
+        const originalOcrText = (ans.original_ocr_text ?? ans.originalOcrText ?? recognizedText).trim();
+        const suggestedCorrectedText = (
+          ans.suggested_corrected_text ?? ans.suggestedCorrectedText ?? recognizedText
+        ).trim();
+        const ansProv = ans.provider || activeProvider;
+        const pageNum = ans.page_number || ans.pageNumber || 1;
+        const conf = ans.confidence ?? 0.94;
 
         answers.push({
           questionId,
           handwrittenData: ans.handwrittenData || "",
           recognizedText,
+          originalOcrText,
+          suggestedCorrectedText,
+          provider: ansProv,
+          confidence: conf,
+          wordConfidence: ans.word_confidence || ans.wordConfidence || [],
+          boundingBoxes: ans.bounding_boxes || ans.boundingBoxes || [],
+          pageNumber: pageNum,
+          sourceImageReference: ans.source_image_reference || answerSheet.uploadedFileUrl || "",
+          generatedOcrImageReference: ans.generated_ocr_image_reference || answerSheet.uploadedFileUrl || "",
+          ocrReviewStatus:
+            ans.review_status || (conf >= 0.85 ? "AUTO_VERIFIED" : "PENDING_REVIEW"),
           hwrStatus: "Completed",
           submissionTime: new Date(),
         });
 
+        enrichedDigitalAnswers.push({
+          ...ans,
+          question_number: qNumStr,
+          normalized_question_number: ans.normalized_question_number || `Q${qNumStr}`,
+          question_id: questionId,
+          question_text: matchedExamQ?.questionText || ans.question_text || `Question ${qNumStr}`,
+          max_marks: matchedExamQ?.maximumMarks || ans.max_marks || 10,
+          text: recognizedText,
+          answer_text: recognizedText,
+          recognizedText,
+          original_ocr_text: originalOcrText,
+          originalOcrText,
+          suggested_corrected_text: suggestedCorrectedText,
+          suggestedCorrectedText,
+          provider: ansProv,
+          confidence: conf,
+          page_number: pageNum,
+          word_confidence: ans.word_confidence || ans.wordConfidence || [],
+          bounding_boxes: ans.bounding_boxes || ans.boundingBoxes || [],
+          review_status: ans.review_status || (conf >= 0.85 ? "AUTO_VERIFIED" : "PENDING_REVIEW"),
+          manual_correction_status: ans.manual_correction_status || "UNMODIFIED",
+          source_image_reference: ans.source_image_reference || answerSheet.uploadedFileUrl || "",
+          generated_ocr_image_reference: ans.generated_ocr_image_reference || answerSheet.uploadedFileUrl || "",
+        });
+
+        questionWiseAnswers.push({
+          questionNumber: qNumStr,
+          questionId,
+          digitizedText: recognizedText,
+          originalOcrText,
+          suggestedCorrectedText,
+          confidence: conf,
+          provider: ansProv,
+          pageNumber: pageNum,
+        });
+
         if (recognizedText) {
-          rawTextParts.push(`Q${String(ans.question_number || idx + 1).replace(/^Q/i, "")}: ${recognizedText}`);
+          rawTextParts.push(`Q${qNumStr}: ${recognizedText}`);
+        }
+        if (originalOcrText) {
+          origTextParts.push(`Q${qNumStr}: ${originalOcrText}`);
         }
       }
     }
 
     const mappedPages = [];
-    if (pages && Array.isArray(pages)) {
+    if (pages && Array.isArray(pages) && pages.length > 0) {
       for (const p of pages) {
+        const pText = p.raw_text || p.extracted_text || p.extractedText || "";
+        const pOrig = p.original_ocr_text || p.originalOcrText || pText;
         mappedPages.push({
-          pageNumber: p.page_number,
-          originalFileReference: p.original_file_reference,
-          processedFileReference: p.processed_file_reference,
+          pageNumber: p.page_number || p.pageNumber || 1,
+          originalFileReference:
+            p.original_file_reference || p.original_image_ref || answerSheet.uploadedFileUrl || "source",
+          processedFileReference:
+            p.processed_file_reference || p.preprocessed_image_ref || answerSheet.uploadedFileUrl || "",
           width: p.width,
           height: p.height,
-          processingStatus: p.processing_status,
+          processingStatus: p.processing_status || p.status || "COMPLETED",
+          rawText: pText,
+          extractedText: pText,
+          originalOcrText: pOrig,
+          suggestedCorrectedText: p.suggested_corrected_text || pText,
+          confidence: p.confidence ?? 0.94,
+          provider: p.provider || activeProvider,
+          wordConfidence: p.word_confidence || [],
+          boundingBoxes: p.bounding_boxes || [],
+          textLayerType: p.text_layer_type || "MIXED",
+          reviewStatus: p.review_status || "PENDING_REVIEW",
         });
 
-        if (rawTextParts.length === 0 && (p.extracted_text || p.extractedText)) {
-          rawTextParts.push(p.extracted_text || p.extractedText);
+        if (rawTextParts.length === 0 && pText) {
+          rawTextParts.push(pText);
+        }
+        if (origTextParts.length === 0 && pOrig) {
+          origTextParts.push(pOrig);
         }
       }
+    } else if (answerSheet.uploadedFileUrl) {
+      mappedPages.push({
+        pageNumber: 1,
+        originalFileReference: answerSheet.uploadedFileUrl,
+        processedFileReference: answerSheet.uploadedFileUrl,
+        processingStatus: "COMPLETED",
+        rawText: rawTextParts.join("\n\n"),
+        extractedText: rawTextParts.join("\n\n"),
+        originalOcrText: origTextParts.join("\n\n"),
+        provider: activeProvider,
+      });
     }
 
+    const finalDigitizedText = rawTextParts.join("\n\n");
+    const finalOriginalOcrText = origTextParts.join("\n\n") || finalDigitizedText;
+
     answerSheet.answers = answers;
+    answerSheet.digital_answers = enrichedDigitalAnswers;
+    answerSheet.questionWiseAnswers = questionWiseAnswers;
+    answerSheet.totalQuestions = enrichedDigitalAnswers.length;
     answerSheet.pages = mappedPages;
-    answerSheet.extractedText = rawTextParts.join("\n\n");
+    answerSheet.extractedText = finalDigitizedText;
+    answerSheet.digitizedText = finalDigitizedText;
+    answerSheet.originalOcrText = finalOriginalOcrText;
+    answerSheet.ocrProvider = activeProvider;
+    answerSheet.documentReference = answerSheet.uploadedFileUrl || answerSheet.documentReference || "";
     answerSheet.processingStatus = "completed";
     answerSheet.ocrStatus = "completed";
     answerSheet.segmentationStatus = "completed";
-    answerSheet.uploadStatus = "HWR Processing";
+    answerSheet.uploadStatus = "AI Evaluation";
     answerSheet.submissionStatus = "Pending AI Evaluation";
     answerSheet.errorMessage = undefined;
     answerSheet.updatedBy = userId;
 
     await answerSheet.save();
-    logger.info(`Background OCR completed successfully for AnswerSheet ${sheetId}`);
+    logger.info(
+      `[Pipeline][Persist] Background OCR persisted for sheet=${sheetId} (provider="${activeProvider}", pages=${mappedPages.length}, segmentedQuestions=${enrichedDigitalAnswers.length}, chars=${finalDigitizedText.length})`
+    );
 
     // Queue AI evaluation pipeline for the recognized answers
-    evaluationPipelineService.queueEvaluation(sheetId, userId || studentId).catch((evalErr) => {
-      logger.error(`Automatic AI evaluation queueing failed for sheet ${sheetId}: ${evalErr.message}`);
+    evaluationPipelineService.queueEvaluation(sheetId, userId || studentId).catch(async (evalErr) => {
+      if (evalErr.message === "ANSWER_KEY_NOT_FOUND") {
+        logger.warn(
+          `[Pipeline][Evaluation] AnswerSheet ${sheetId}: AI evaluation deferred — no approved answer key for this exam yet. Marking AWAITING_ANSWER_KEY.`
+        );
+        await AnswerSheet.findByIdAndUpdate(sheetId, {
+          evaluationStatus: "AWAITING_ANSWER_KEY",
+          evaluationCurrentStep: "Waiting for an approved answer key",
+          evaluationError: null,
+          submissionStatus: "Submitted",
+          uploadStatus: "Awaiting Answer Key",
+        }).catch(() => {});
+      } else if (evalErr.message !== "EVALUATION_ALREADY_RUNNING") {
+        logger.error(`[Pipeline][Evaluation] Automatic AI evaluation queueing failed for sheet ${sheetId}: ${evalErr.message}`);
+        await AnswerSheet.findByIdAndUpdate(sheetId, {
+          evaluationStatus: "EVALUATION_FAILED",
+          evaluationCurrentStep: "Evaluation queueing failed",
+          evaluationError: evalErr.message,
+          uploadStatus: "Evaluation Failed",
+        }).catch(() => {});
+      }
     });
   } catch (error) {
-    logger.error(`Background OCR pipeline failed for AnswerSheet ${sheetId}: ${error.message}`);
+    logger.error(`[Pipeline][Failure] Background OCR pipeline failed for AnswerSheet ${sheetId}: ${error.message}`);
     try {
+      const existing = await AnswerSheet.findById(sheetId);
+      const preservedPages =
+        existing && Array.isArray(existing.pages) && existing.pages.length > 0
+          ? existing.pages
+          : existing?.uploadedFileUrl
+          ? [
+              {
+                pageNumber: 1,
+                originalFileReference: existing.uploadedFileUrl,
+                processedFileReference: existing.uploadedFileUrl,
+                processingStatus: "FAILED",
+                provider: existing.ocrProvider || process.env.HWR_PROVIDER || "textract",
+              },
+            ]
+          : [];
       await AnswerSheet.findByIdAndUpdate(sheetId, {
         processingStatus: "failed",
         ocrStatus: "failed",
         segmentationStatus: "failed",
         uploadStatus: "Failed",
+        submissionStatus: "Failed",
+        pages: preservedPages,
         errorMessage: error.message,
       });
     } catch (dbErr) {
-      logger.error(`Failed to save error status for AnswerSheet ${sheetId}: ${dbErr.message}`);
+      logger.error(`[Pipeline][Failure] Failed to save error status for AnswerSheet ${sheetId}: ${dbErr.message}`);
     }
   }
 };
@@ -1216,6 +1882,10 @@ export const submitExam = async (examId, userId) => {
   }
 
   answerSheet.submissionStatus = "Submitted";
+  answerSheet.isFinalSubmission = true;
+  answerSheet.processingStatus = "processing";
+  answerSheet.ocrStatus = "processing";
+  answerSheet.uploadStatus = "HWR Processing";
   answerSheet.submittedAt = new Date();
   if (!answerSheet.facultyId && answerSheet.exam && answerSheet.exam.createdBy) {
     answerSheet.facultyId = answerSheet.exam.createdBy;
@@ -1225,6 +1895,13 @@ export const submitExam = async (examId, userId) => {
   await answerSheet.save();
 
   logger.info(`Student ${userId} submitted exam ${examId}`);
+
+  // Trigger background HWR and AI evaluation pipeline for digital exam submission
+  processDigitalExamHWRBackground(answerSheet._id, userId, userId).catch((err) => {
+    logger.error(
+      `Unhandled rejection in background digital HWR processing for sheet ${answerSheet._id}: ${err.message}`
+    );
+  });
 
   // Create notifications
   // 1. Notify Student
@@ -1301,10 +1978,117 @@ export const getReviewStatus = async (examId, userId) => {
   };
 };
 
+export const updateAnswerOcrCorrection = async (sheetId, payload, userId) => {
+  const { questionId, questionNumber, pageNumber, correctedText, reEvaluate = true } = payload || {};
+  if (typeof correctedText !== "string") {
+    throw new ApiError(STATUS_CODES.BAD_REQUEST, "correctedText string is required");
+  }
+
+  const answerSheet = await AnswerSheet.findOne({ _id: sheetId, isDeleted: false });
+  if (!answerSheet) {
+    throw new ApiError(STATUS_CODES.NOT_FOUND, "Answer sheet not found");
+  }
+
+  const exam = await Exam.findById(answerSheet.exam);
+  const examQuestions = exam?.questions || [];
+
+  const cleanQNum = questionNumber !== undefined && questionNumber !== null
+    ? String(questionNumber).replace(/^Q/i, "").trim()
+    : null;
+
+  let targetAnswerIndex = -1;
+  if (Array.isArray(answerSheet.answers) && answerSheet.answers.length > 0) {
+    targetAnswerIndex = answerSheet.answers.findIndex((ans, idx) => {
+      if (questionId && ans.questionId && ans.questionId.toString() === String(questionId)) {
+        return true;
+      }
+      if (cleanQNum) {
+        const matchedExamQ = examQuestions.find(
+          (eq) => eq._id && ans.questionId && eq._id.toString() === ans.questionId.toString()
+        );
+        const ansQNum = matchedExamQ ? String(matchedExamQ.questionNumber) : String(idx + 1);
+        if (ansQNum === cleanQNum) return true;
+      }
+      if (pageNumber && (ans.pageNumber === Number(pageNumber) || idx + 1 === Number(pageNumber))) {
+        return true;
+      }
+      return false;
+    });
+  }
+
+  const trimmedCorrection = correctedText.trim();
+  const now = new Date();
+
+  if (targetAnswerIndex > -1) {
+    const ans = answerSheet.answers[targetAnswerIndex];
+    // Preserve originalOcrText untouched!
+    if (!ans.originalOcrText && ans.recognizedText) {
+      ans.originalOcrText = ans.recognizedText;
+    }
+    ans.verifiedText = trimmedCorrection;
+    ans.recognizedText = trimmedCorrection;
+    ans.ocrReviewStatus = "FACULTY_CORRECTED";
+    ans.ocrCorrectedBy = userId;
+    ans.ocrCorrectedAt = now;
+    ans.needsReview = false;
+  }
+
+  if (Array.isArray(answerSheet.digital_answers) && answerSheet.digital_answers.length > 0) {
+    answerSheet.digital_answers = answerSheet.digital_answers.map((da, idx) => {
+      const daQNum = String(da.question_number || idx + 1).replace(/^Q/i, "").trim();
+      const matchesQ =
+        (questionId && da.question_id && String(da.question_id) === String(questionId)) ||
+        (cleanQNum && daQNum === cleanQNum) ||
+        (targetAnswerIndex > -1 && idx === targetAnswerIndex);
+      if (matchesQ) {
+        return {
+          ...da,
+          original_ocr_text: da.original_ocr_text || da.recognizedText || da.text || "",
+          verified_text: trimmedCorrection,
+          text: trimmedCorrection,
+          answer_text: trimmedCorrection,
+          recognizedText: trimmedCorrection,
+          review_status: "FACULTY_CORRECTED",
+          manual_correction_status: "FACULTY_CORRECTED",
+        };
+      }
+      return da;
+    });
+    answerSheet.markModified("digital_answers");
+  }
+
+  // Update extractedText summary from answers / digital_answers
+  if (Array.isArray(answerSheet.digital_answers) && answerSheet.digital_answers.length > 0) {
+    answerSheet.extractedText = answerSheet.digital_answers
+      .map((da, idx) => `Q${String(da.question_number || idx + 1).replace(/^Q/i, "")}: ${da.verified_text || da.text || ""}`)
+      .join("\n\n");
+  } else if (Array.isArray(answerSheet.answers) && answerSheet.answers.length > 0) {
+    answerSheet.extractedText = answerSheet.answers
+      .map((a, idx) => `Q${idx + 1}: ${a.verifiedText || a.recognizedText || ""}`)
+      .join("\n\n");
+  }
+
+  answerSheet.updatedBy = userId;
+  await answerSheet.save();
+
+  // Trigger AI re-evaluation with the faculty-verified answer text
+  if (reEvaluate) {
+    const qNumToReEval = cleanQNum ? Number(cleanQNum) : null;
+    evaluationPipelineService
+      .queueEvaluation(sheetId, userId, qNumToReEval ? { scope: "QUESTION", questionNumber: qNumToReEval } : {})
+      .catch((err) => {
+        logger.warn(`Auto re-evaluation after faculty OCR correction skipped/deferred: ${err.message}`);
+      });
+  }
+
+  return await getAnswerSheetById(sheetId, userId, ROLES.FACULTY);
+};
+
 export default {
   createAnswerSheet,
   getAnswerSheetById,
   getDigitalAnswers,
+  getAnswerSheetPageFile,
   getAllAnswerSheets,
   updateAnswerSheet,
   deleteAnswerSheet,
@@ -1316,4 +2100,5 @@ export default {
   getExamAnswerSheets,
   uploadAnswerSheets,
   retryAnswerSheet,
+  updateAnswerOcrCorrection,
 };

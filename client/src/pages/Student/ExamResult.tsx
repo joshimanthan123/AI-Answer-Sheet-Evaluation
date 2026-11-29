@@ -76,10 +76,18 @@ export const ExamResult: React.FC = () => {
     );
   }
 
-  const { exam = {}, result = {}, questions = [] } = resultData || {};
-  const totalObtained = result.obtainedMarks ?? 0;
-  const totalMax = result.totalMarks ?? 0;
-  const percentage = result.percentage ?? (totalMax > 0 ? ((totalObtained / totalMax) * 100).toFixed(1) : 0);
+  const rawExam = resultData?.exam || {};
+  const rawResult = resultData?.result || {};
+  const examName = rawExam.name || resultData?.examTitle || 'Exam Result';
+  const subjectCode = rawExam.subjectCode || resultData?.subjectCode || 'N/A';
+  const totalObtained = rawResult.obtainedMarks ?? resultData?.obtainedMarks ?? 0;
+  const totalMax = rawResult.totalMarks ?? resultData?.totalMarks ?? 0;
+  const percentage =
+    rawResult.percentage ??
+    resultData?.percentage ??
+    (totalMax > 0 ? ((totalObtained / totalMax) * 100).toFixed(1) : 0);
+  const assignedGrade = rawResult.grade || resultData?.grade || 'Passed';
+  const questions = Array.isArray(resultData?.questions) ? resultData.questions : [];
 
   return (
     <div className="flex flex-col gap-6 py-4 text-left animate-fade-in max-w-4xl mx-auto">
@@ -97,9 +105,9 @@ export const ExamResult: React.FC = () => {
       {/* Header */}
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
         <div>
-          <h2 className="text-2xl font-black text-on-surface font-display">{exam.name || 'Exam Result'}</h2>
+          <h2 className="text-2xl font-black text-on-surface font-display">{examName}</h2>
           <p className="text-sm text-on-surface-variant mt-1">
-            Subject Code: <strong className="text-on-surface">{exam.subjectCode || 'N/A'}</strong>
+            Subject Code: <strong className="text-on-surface">{subjectCode}</strong>
           </p>
         </div>
         <div className="flex items-center gap-2 px-3 py-1.5 bg-green-50 text-green-700 font-mono text-xs font-bold rounded-xl border border-green-200">
@@ -132,7 +140,7 @@ export const ExamResult: React.FC = () => {
           <p className="text-xxs font-bold text-on-surface-variant uppercase tracking-wider">Assigned Grade</p>
           <div className="flex items-baseline gap-1 mt-2">
             <span className="text-3xl font-bold text-green-600 font-display">
-              {result.grade || 'Passed'}
+              {assignedGrade}
             </span>
           </div>
         </div>
@@ -146,21 +154,24 @@ export const ExamResult: React.FC = () => {
         </h3>
 
         <div className="flex flex-col gap-4">
-          {questions.map((q: any) => {
-            const isExpanded = !!expandedQuestions[q.questionId];
+          {questions.map((q: any, idx: number) => {
+            const qKey = q.questionId || `q-${idx}`;
+            const isExpanded = !!expandedQuestions[qKey];
+            const qObtained = q.obtainedMarks ?? q.awardedMarks ?? 0;
+            const qMax = q.maxMarks ?? q.maximumMarks ?? 10;
             return (
               <div 
-                key={q.questionId}
+                key={qKey}
                 className="glass-card rounded-2xl bg-surface border border-outline-variant/10 overflow-hidden shadow-sm transition-all"
               >
                 {/* Accordion header */}
                 <div 
-                  onClick={() => toggleQuestion(q.questionId)}
+                  onClick={() => toggleQuestion(qKey)}
                   className="p-5 flex justify-between items-start gap-4 cursor-pointer hover:bg-outline-variant/5 transition-colors select-none"
                 >
                   <div className="flex gap-3 items-start">
                     <span className="px-2.5 py-1 bg-outline-variant/10 rounded-lg text-xxs font-bold text-on-surface-variant font-mono">
-                      Q{q.questionNumber || '#'}
+                      Q{q.questionNumber || idx + 1}
                     </span>
                     <p className="text-sm font-bold text-on-surface line-clamp-1 md:line-clamp-none max-w-xl text-left">
                       {q.questionText}
@@ -169,7 +180,7 @@ export const ExamResult: React.FC = () => {
 
                   <div className="flex items-center gap-4 flex-shrink-0">
                     <span className="text-xs font-bold text-on-surface font-mono">
-                      {q.obtainedMarks} / {q.maxMarks} Marks
+                      {qObtained} / {qMax} Marks
                     </span>
                     <span className={`material-symbols-outlined text-on-surface-variant transition-transform duration-250 ${isExpanded ? 'rotate-180' : ''}`}>
                       expand_more

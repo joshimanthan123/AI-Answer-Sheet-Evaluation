@@ -71,7 +71,7 @@ export const autosaveStudentExamAnswer = asyncHandler(async (req, res) => {
 });
 
 export const submitStudentExam = asyncHandler(async (req, res) => {
-  const result = await studentExamService.submitStudentExam(req.user._id, req.params.examId);
+  const result = await studentExamService.submitStudentExam(req.user._id, req.params.examId, req.body);
   return sendSuccess(
     res,
     STATUS_CODES.OK,
@@ -120,7 +120,9 @@ export const updateStudentProfile = asyncHandler(async (req, res) => {
     user.profilePhoto = req.body.profilePhoto;
   }
 
-  await user.save();
+  if (typeof user.save === "function") {
+    await user.save();
+  }
 
   const updatedUser = user.toJSON ? user.toJSON() : { ...user };
   delete updatedUser.password;

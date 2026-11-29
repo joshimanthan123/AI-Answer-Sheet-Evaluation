@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import answerSheetService from '../services/answerSheet.service';
 import historicalEvaluationService from '../services/historicalEvaluation.service';
+import { renderStrokesSmooth, PadStroke } from '../utils/digitalPadExport';
 
 interface AnswerSheetViewerProps {
   sheetId: string;
@@ -38,6 +39,20 @@ export const AnswerSheetViewer: React.FC<AnswerSheetViewerProps> = ({
   const [finalizing, setFinalizing] = useState<boolean>(false);
   const [finalizeError, setFinalizeError] = useState<string | null>(null);
 
+  // Part D — Faculty OCR Correction & Digital OCR Image Preview State
+  const [ocrEditState, setOcrEditState] = useState<{
+    [qKey: string]: {
+      editing: boolean;
+      text: string;
+      saving: boolean;
+      error: string | null;
+      success: string | null;
+    };
+  }>({});
+  const [canvasViewMode, setCanvasViewMode] = useState<{
+    [qKey: string]: 'both' | 'canvas' | 'ocr_image';
+  }>({});
+
   // Phase 3F — Historical Evaluation Reference States
   const [showHistModal, setShowHistModal] = useState<boolean>(false);
   const [histStep, setHistStep] = useState<'select' | 'preview'>('select');
@@ -53,9 +68,23 @@ export const AnswerSheetViewer: React.FC<AnswerSheetViewerProps> = ({
   const [runningRefEval, setRunningRefEval] = useState<boolean>(false);
   const [refError, setRefError] = useState<string | null>(null);
 
-  // Cache of page Object URLs to prevent multi-fetches of the same image
-  const [pageUrls, setPageUrls] = useState<{ [page: number]: string }>({});
+  // Cache of page Object URLs and MIME types to prevent multi-fetches and distinguish PDF vs rendered PNG scans
+  const [pageUrls, setPageUrls] = useState<{ [cacheKey: string]: string }>({});
+  const [pageMimes, setPageMimes] = useState<{ [cacheKey: string]: string }>({});
   const pageUrlsRef = useRef(pageUrls);
+  const [imageVariant, setImageVariant] = useState<'original' | 'processed'>('original');
+  const [digitalViewMode, setDigitalViewMode] = useState<'questions' | 'pages'>('questions');
+
+  const [retryingOcr, setRetryingOcr] = useState<boolean>(false);
+  const [retryFeedback, setRetryFeedback] = useState<string | null>(null);
+
+  const formatConfidencePct = (raw: unknown): string => {
+    if (raw === null || raw === undefined || raw === '') return 'N/A';
+    const num = Number(raw);
+    if (Number.isNaN(num)) return 'N/A';
+    const pct = num > 1 ? Math.min(100, Math.round(num)) : Math.min(100, Math.round(num * 100));
+    return `${pct}%`;
+  };
 
   // Sync ref
   useEffect(() => {
@@ -81,7 +110,7 @@ export const AnswerSheetViewer: React.FC<AnswerSheetViewerProps> = ({
           console.log('[AnswerSheetViewer] Normalized digital_answers:', sheetData.digital_answers);
           setSheet(sheetData);
           if (isInitial) setCurrentPage(1);
-          if (!sheetData.pages || sheetData.pages.length === 0) {
+          if ((!sheetData.pages || sheetData.pages.length === 0) && !sheetData.uploadedFileUrl) {
             setActiveTab('digital');
           }
 
@@ -113,25 +142,26 @@ export const AnswerSheetViewer: React.FC<AnswerSheetViewerProps> = ({
     };
   }, [sheetId, isFaculty]);
 
-  // Fetch image page blob whenever currentPage changes and is not cached
+  // Fetch image page blob whenever currentPage or imageVariant changes and is not cached
   useEffect(() => {
     if (!sheet || !sheet.pages || sheet.pages.length === 0) return;
-    
-    // Check if URL is already cached
-    if (pageUrls[currentPage]) return;
+
+    const cacheKey = `${currentPage}:${imageVariant}`;
+    if (pageUrls[cacheKey]) return;
 
     const fetchPageImage = async () => {
       try {
-        const objectUrl = await answerSheetService.getPageImageObjectURL(sheetId, currentPage, isFaculty, 'original');
-        setPageUrls((prev) => ({ ...prev, [currentPage]: objectUrl }));
+        const media = await answerSheetService.getPageMedia(sheetId, currentPage, isFaculty, imageVariant);
+        setPageUrls((prev) => ({ ...prev, [cacheKey]: media.url }));
+        setPageMimes((prev) => ({ ...prev, [cacheKey]: media.mimeType }));
       } catch (err) {
-        console.warn(`Failed to fetch page ${currentPage} blob.`);
-        setPageUrls((prev) => ({ ...prev, [currentPage]: 'error' }));
+        console.warn(`Failed to fetch page ${currentPage} (${imageVariant}) blob.`);
+        setPageUrls((prev) => ({ ...prev, [cacheKey]: 'error' }));
       }
     };
 
     fetchPageImage();
-  }, [currentPage, sheet, sheetId, isFaculty, pageUrls]);
+  }, [currentPage, imageVariant, sheet, sheetId, isFaculty, pageUrls]);
 
   // Cleanup ObjectURLs on unmount
   useEffect(() => {
@@ -164,7 +194,14 @@ export const AnswerSheetViewer: React.FC<AnswerSheetViewerProps> = ({
   }
 
   const totalPages = sheet.page_count || 1;
-  const currentImage = pageUrls[currentPage];
+  const currentImageKey = `${currentPage}:${imageVariant}`;
+  const currentImage = pageUrls[currentImageKey];
+  const activePageMeta = Array.isArray(sheet.pages)
+    ? sheet.pages.find((p: any) => Number(p.page_number || p.pageNumber) === currentPage) || sheet.pages[currentPage - 1]
+    : null;
+  const hasProcessedImage = Boolean(
+    activePageMeta?.processed_image_path || activePageMeta?.processedFileReference
+  );
 
   // Sync click helper: changes page and shifts tab if needed
   const handleSyncQuestion = (pageNumber: number, targetTab?: 'original' | 'side-by-side') => {
@@ -181,29 +218,51 @@ export const AnswerSheetViewer: React.FC<AnswerSheetViewerProps> = ({
     setFitToScreen(false);
   };
 
-// Interactive Canvas renderer for digital handwritten strokes
-const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?: number }> = ({
+// Interactive Canvas renderer for digital handwritten strokes + Generated High-Res OCR Image preview
+const StrokeCanvas: React.FC<{
+  strokes: any[];
+  pages?: any[];
+  questionNumber?: string;
+  height?: number;
+  generatedOcrImageRef?: string;
+  viewMode?: 'both' | 'canvas' | 'ocr_image';
+  onViewModeChange?: (mode: 'both' | 'canvas' | 'ocr_image') => void;
+}> = ({
   strokes,
+  pages,
   questionNumber = '1',
   height = 240,
+  generatedOcrImageRef,
+  viewMode = 'both',
+  onViewModeChange,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [generatedDataUrl, setGeneratedDataUrl] = useState<string>('');
+  const [selectedPadPageIdx, setSelectedPadPageIdx] = useState<number>(0);
+
+  const normalizedPages = Array.isArray(pages) && pages.length > 0
+    ? pages.filter((p) => Array.isArray(p?.strokes) && p.strokes.length > 0)
+    : [];
+  const activePadPage = normalizedPages.length > 0
+    ? normalizedPages[Math.min(selectedPadPageIdx, normalizedPages.length - 1)]
+    : null;
+  const activeStrokes: PadStroke[] = activePadPage ? activePadPage.strokes : (strokes || []);
+  const activeImageRef = activePadPage?.imageDataUrl || generatedOcrImageRef;
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    if (!strokes || strokes.length === 0) {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!activeStrokes || activeStrokes.length === 0) {
+      setGeneratedDataUrl('');
       return;
     }
 
     // Calculate stroke bounds to auto-fit inside canvas
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    strokes.forEach((stroke) => {
-      if (stroke.points && Array.isArray(stroke.points)) {
+    activeStrokes.forEach((stroke) => {
+      const isEraser =
+        stroke.isEraser ||
+        String(stroke.color || '').toLowerCase() === '#fcfeff' ||
+        String(stroke.color || '').toLowerCase() === '#ffffff';
+      if (!isEraser && stroke.points && Array.isArray(stroke.points)) {
         stroke.points.forEach((pt: any) => {
           if (pt.x < minX) minX = pt.x;
           if (pt.y < minY) minY = pt.y;
@@ -213,51 +272,72 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
       }
     });
 
-    const padding = 20;
-    const contentWidth = (maxX > minX && isFinite(maxX)) ? maxX - minX + padding * 2 : 600;
-    const contentHeight = (maxY > minY && isFinite(maxY)) ? maxY - minY + padding * 2 : height;
-
-    canvas.width = Math.max(700, contentWidth);
-    canvas.height = Math.max(height, contentHeight);
-
-    // Background paper styling
-    ctx.fillStyle = '#fcfeff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    // Graph grid background
-    ctx.strokeStyle = '#eef3f7';
-    ctx.lineWidth = 0.8;
-    for (let x = 0; x < canvas.width; x += 25) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, canvas.height);
-      ctx.stroke();
-    }
-    for (let y = 0; y < canvas.height; y += 25) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(canvas.width, y);
-      ctx.stroke();
+    if (!isFinite(minX)) {
+      minX = 0;
+      minY = 0;
+      maxX = 600;
+      maxY = height;
     }
 
-    // Render strokes
-    strokes.forEach((stroke) => {
-      if (!stroke.points || stroke.points.length === 0) return;
-      ctx.beginPath();
-      ctx.strokeStyle = stroke.color || '#0000FF';
-      ctx.lineWidth = stroke.width || 3;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
+    // 1. Render Original Handwritten Canvas with smooth quadratic Bezier + pressure strokes
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        const padding = 28;
+        canvas.width = Math.max(700, Math.ceil(maxX + padding));
+        canvas.height = Math.max(height, Math.ceil(maxY + padding));
 
-      ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
-      for (let i = 1; i < stroke.points.length; i++) {
-        ctx.lineTo(stroke.points[i].x, stroke.points[i].y);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // Subtle college-ruled lines
+        ctx.strokeStyle = '#E2E8F0';
+        ctx.lineWidth = 0.8;
+        for (let y = 36; y < canvas.height; y += 32) {
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(canvas.width, y);
+          ctx.stroke();
+        }
+
+        renderStrokesSmooth(ctx, activeStrokes, {
+          scaleX: 1,
+          scaleY: 1,
+          useDestinationOutForEraser: false,
+        });
       }
-      ctx.stroke();
-    });
-  }, [strokes, height]);
+    }
 
-  if (!strokes || strokes.length === 0) {
+    // 2. Build or resolve High-Resolution 2x White-Background OCR Image
+    if (activeImageRef && activeImageRef.startsWith('data:image/')) {
+      setGeneratedDataUrl(activeImageRef);
+    } else {
+      const scale = 2;
+      const margin = 48;
+      const bboxW = Math.max(120, Math.ceil(maxX - minX));
+      const bboxH = Math.max(60, Math.ceil(maxY - minY));
+      const offscreen = document.createElement('canvas');
+      offscreen.width = (bboxW + margin * 2) * scale;
+      offscreen.height = (bboxH + margin * 2) * scale;
+      const octx = offscreen.getContext('2d');
+      if (octx) {
+        octx.fillStyle = '#ffffff';
+        octx.fillRect(0, 0, offscreen.width, offscreen.height);
+        renderStrokesSmooth(octx, activeStrokes, {
+          offsetX: minX - margin,
+          offsetY: minY - margin,
+          scaleX: scale,
+          scaleY: scale,
+          forceDarkInkForOcr: true,
+          useDestinationOutForEraser: false,
+        });
+        setGeneratedDataUrl(offscreen.toDataURL('image/png'));
+      }
+    }
+  }, [activeStrokes, height, activeImageRef, viewMode]);
+
+  if (!activeStrokes || activeStrokes.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center p-6 bg-slate-50 border border-dashed border-outline-variant/30 rounded-xl text-outline text-xs italic">
         <span className="material-symbols-outlined text-outline/50 text-2xl mb-1">draw</span>
@@ -267,12 +347,92 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
   }
 
   return (
-    <div className="w-full overflow-x-auto bg-slate-50 border border-outline-variant/20 rounded-xl p-2 select-none">
-      <div className="flex justify-between items-center px-2 pb-1 text-[10px] text-outline font-bold">
-        <span>Handwritten Digital Canvas Stroke Data ({strokes.length} strokes)</span>
-        <span className="text-primary font-mono">Q{questionNumber} Vector Canvas</span>
+    <div className="w-full bg-slate-50 dark:bg-surface-container-low border border-outline-variant/20 rounded-xl p-3 select-none space-y-2.5">
+      <div className="flex flex-wrap justify-between items-center gap-2 px-1 text-[10px] text-outline font-bold">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="material-symbols-outlined text-primary text-sm">gesture</span>
+          <span>Digital Handwriting Capture ({activeStrokes.length} strokes)</span>
+          <span className="text-primary font-mono bg-primary/10 px-1.5 py-0.5 rounded">Q{questionNumber}</span>
+          {normalizedPages.length > 1 && (
+            <div className="inline-flex items-center gap-1 ml-1">
+              {normalizedPages.map((pg, pIdx) => (
+                <button
+                  key={pIdx}
+                  type="button"
+                  onClick={() => setSelectedPadPageIdx(pIdx)}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer border ${
+                    selectedPadPageIdx === pIdx
+                      ? 'bg-primary text-on-primary border-primary'
+                      : 'bg-white text-outline border-outline-variant/30 hover:text-on-surface'
+                  }`}
+                >
+                  P{pg.pageNumber || pIdx + 1}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        {onViewModeChange && (
+          <div className="inline-flex rounded-lg bg-white dark:bg-surface-container p-0.5 border border-outline-variant/20">
+            <button
+              type="button"
+              onClick={() => onViewModeChange('both')}
+              className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer transition ${
+                viewMode === 'both' ? 'bg-primary text-on-primary' : 'text-outline hover:text-on-surface'
+              }`}
+            >
+              Split Compare
+            </button>
+            <button
+              type="button"
+              onClick={() => onViewModeChange('canvas')}
+              className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer transition ${
+                viewMode === 'canvas' ? 'bg-primary text-on-primary' : 'text-outline hover:text-on-surface'
+              }`}
+            >
+              Original Canvas
+            </button>
+            <button
+              type="button"
+              onClick={() => onViewModeChange('ocr_image')}
+              className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer transition ${
+                viewMode === 'ocr_image' ? 'bg-primary text-on-primary' : 'text-outline hover:text-on-surface'
+              }`}
+            >
+              Generated OCR Image (2x)
+            </button>
+          </div>
+        )}
       </div>
-      <canvas ref={canvasRef} className="block rounded-lg shadow-xs bg-white border border-outline-variant/10 max-w-full" />
+
+      <div className={`grid gap-3 ${viewMode === 'both' ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'}`}>
+        {(viewMode === 'both' || viewMode === 'canvas') && (
+          <div className="overflow-x-auto bg-white rounded-lg border border-outline-variant/15 p-2">
+            <span className="text-[9px] font-extrabold uppercase text-outline block mb-1">
+              Original Handwritten Canvas (Smooth Bezier Slate)
+            </span>
+            <canvas ref={canvasRef} className="block rounded shadow-2xs bg-white max-w-full" />
+          </div>
+        )}
+
+        {(viewMode === 'both' || viewMode === 'ocr_image') && generatedDataUrl && (
+          <div className="overflow-x-auto bg-white rounded-lg border border-outline-variant/15 p-2 flex flex-col justify-between">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-[9px] font-extrabold uppercase text-primary block">
+                Generated High-Res OCR Image (2x White-BG Normalized)
+              </span>
+              <span className="text-[9px] font-mono text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded font-bold">
+                300 DPI Equivalent
+              </span>
+            </div>
+            <img
+              src={generatedDataUrl}
+              alt={`Generated High-Res OCR for Q${questionNumber}`}
+              className="max-h-[220px] w-auto object-contain rounded border border-slate-100 mx-auto"
+            />
+          </div>
+        )}
+      </div>
     </div>
   );
 };
@@ -322,6 +482,28 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
             >
               <span className="material-symbols-outlined text-lg">chevron_right</span>
             </button>
+            {hasProcessedImage && (
+              <div className="inline-flex rounded-lg border border-outline-variant/25 overflow-hidden ml-2">
+                <button
+                  type="button"
+                  onClick={() => setImageVariant('original')}
+                  className={`px-2 py-1 text-[10px] font-bold cursor-pointer ${
+                    imageVariant === 'original' ? 'bg-primary text-on-primary' : 'text-outline hover:bg-surface-container'
+                  }`}
+                >
+                  Original
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setImageVariant('processed')}
+                  className={`px-2 py-1 text-[10px] font-bold cursor-pointer ${
+                    imageVariant === 'processed' ? 'bg-primary text-on-primary' : 'text-outline hover:bg-surface-container'
+                  }`}
+                >
+                  Enhanced
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-1">
@@ -374,7 +556,7 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
                 onClick={() => {
                   setPageUrls((prev) => {
                     const copy = { ...prev };
-                    delete copy[currentPage];
+                    delete copy[currentImageKey];
                     return copy;
                   });
                 }}
@@ -386,11 +568,12 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
             </div>
           ) : currentImage ? (
             (() => {
-              const isPdf = sheet.original_format === 'PDF' ||
-                            sheet.fileType === 'application/pdf' ||
-                            (sheet.original_filename && sheet.original_filename.toLowerCase().endsWith('.pdf')) ||
-                            (sheet.uploadedFileName && sheet.uploadedFileName.toLowerCase().endsWith('.pdf')) ||
-                            (typeof currentImage === 'string' && currentImage.includes('.pdf'));
+              const actualMime = (pageMimes[currentImageKey] || '').toLowerCase();
+              const isPdf =
+                actualMime === 'application/pdf' ||
+                (!actualMime.startsWith('image/') &&
+                  typeof currentImage === 'string' &&
+                  currentImage.toLowerCase().includes('.pdf'));
 
               if (isPdf && currentImage.startsWith('blob:')) {
                 return (
@@ -420,7 +603,7 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
                   }
                   onError={() => {
                     // If <img> tag fails on URL, fallback to error state
-                    setPageUrls((prev) => ({ ...prev, [currentPage]: 'error' }));
+                    setPageUrls((prev) => ({ ...prev, [currentImageKey]: 'error' }));
                   }}
                 />
               );
@@ -436,34 +619,223 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
     );
   };
 
+  const handleRetryOcr = async () => {
+    setRetryingOcr(true);
+    setRetryFeedback(null);
+    try {
+      await answerSheetService.retryAnswerSheet(sheetId);
+      const fetchMethod = isFaculty
+        ? answerSheetService.getFacultySheetDetail
+        : answerSheetService.getStudentSheetDetail;
+      const refreshed: any = await fetchMethod(sheetId);
+      if (refreshed?.success && refreshed?.data) {
+        setSheet(refreshed.data);
+        setPageUrls({});
+        const refreshedStatus = String(
+          refreshed.data.processing_status || refreshed.data.processingStatus || ''
+        ).toUpperCase();
+        if (refreshedStatus === 'FAILED') {
+          setRetryFeedback(
+            refreshed.data.errorMessage ||
+              refreshed.data.error_message ||
+              'OCR retry failed. Check OCR service and AWS Textract credentials.'
+          );
+        }
+      }
+    } catch (retryErr: any) {
+      setRetryFeedback(retryErr?.message || 'Failed to trigger OCR retry.');
+    } finally {
+      setRetryingOcr(false);
+    }
+  };
+
   // Render digital answers pane
   const renderDigitalPane = (isSplit = false) => {
     const answers = sheet.digital_answers || [];
-    const status = String(sheet.processing_status || sheet.processingStatus || sheet.uploadStatus || '').toUpperCase();
-    const isProcessing = ['QUEUED', 'PROCESSING', 'PREPROCESSING', 'OCR_PROCESSING', 'SEGMENTING', 'HWR PROCESSING', 'UPLOADED'].includes(status);
-    
+    const status = String(sheet.processing_status || sheet.processingStatus || sheet.ocrStatus || sheet.uploadStatus || '').toUpperCase();
+    const isProcessing = [
+      'QUEUED',
+      'PROCESSING',
+      'SPLITTING_PAGES',
+      'PREPROCESSING',
+      'RECOGNIZING_TEXT',
+      'OCR_PROCESSING',
+      'SEGMENTING',
+      'SEGMENTING_ANSWERS',
+      'HWR PROCESSING',
+      'UPLOADED',
+      'IN_PROGRESS',
+    ].includes(status);
+    const isFailed = status === 'FAILED' || String(sheet.ocrStatus || '').toUpperCase() === 'FAILED';
+    const failureReason =
+      retryFeedback ||
+      sheet.errorMessage ||
+      sheet.error_message ||
+      sheet.error_details ||
+      'Handwriting OCR extraction failed for this answer sheet.';
+
     if (answers.length === 0) {
       return (
-        <div className="text-center py-16 bg-white dark:bg-surface-container border border-outline-variant/20 rounded-2xl flex flex-col items-center justify-center space-y-3">
+        <div className="text-center py-12 px-6 bg-white dark:bg-surface-container border border-outline-variant/20 rounded-2xl flex flex-col items-center justify-center space-y-3">
           {isProcessing ? (
             <>
               <div className="w-10 h-10 border-4 border-primary border-t-transparent rounded-full animate-spin mb-2" />
-              <h4 className="text-base font-bold text-on-surface">Digitizing OCR & Handwriting...</h4>
-              <p className="text-xs text-outline max-w-sm">Transcribing handwritten text and segmenting answer blocks from uploaded sheet scan.</p>
+              <h4 className="text-base font-bold text-on-surface">Digitizing OCR &amp; Handwriting...</h4>
+              <p className="text-xs text-outline max-w-sm">
+                {sheet.current_step || 'Transcribing handwritten text and segmenting answer blocks from uploaded sheet scan.'}
+              </p>
+            </>
+          ) : isFailed ? (
+            <>
+              <span className="material-symbols-outlined text-5xl text-error mb-1">error</span>
+              <h4 className="text-base font-black text-error">OCR Processing Failed</h4>
+              <p className="text-xs text-on-surface/80 max-w-md bg-error/5 border border-error/20 rounded-xl p-3.5 text-left leading-relaxed">
+                {failureReason}
+              </p>
+              <button
+                type="button"
+                disabled={retryingOcr}
+                onClick={handleRetryOcr}
+                className="mt-2 px-5 py-2 bg-primary hover:bg-primary/95 text-on-primary font-bold text-xs rounded-xl shadow-sm transition-all active:scale-95 disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+              >
+                <span className={`material-symbols-outlined text-sm ${retryingOcr ? 'animate-spin' : ''}`}>refresh</span>
+                <span>{retryingOcr ? 'Retrying OCR...' : 'Retry OCR Processing'}</span>
+              </button>
             </>
           ) : (
             <>
               <span className="material-symbols-outlined text-6xl text-outline mb-2">description</span>
               <h4 className="text-lg font-bold">Digital answer not available yet.</h4>
+              <p className="text-xs text-outline max-w-sm">
+                No digitized questions have been saved for this submission yet.
+              </p>
             </>
           )}
         </div>
       );
     }
 
+    const rawPages: any[] = Array.isArray(sheet.pages) ? sheet.pages : [];
+
     return (
       <div className="space-y-4 max-h-[72vh] overflow-y-auto pr-2 text-left">
-        {answers.map((ans: any, idx: number) => {
+        {/* Question-Wise vs Page-Wise Raw Extracted Digital Text Switcher */}
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-container-low p-2.5 rounded-xl border border-outline-variant/20 sticky top-0 z-10">
+          <div className="inline-flex rounded-lg bg-surface-container p-0.5 border border-outline-variant/20">
+            <button
+              type="button"
+              onClick={() => setDigitalViewMode('questions')}
+              className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all cursor-pointer ${
+                digitalViewMode === 'questions'
+                  ? 'bg-primary text-on-primary shadow-xs'
+                  : 'text-outline hover:text-on-surface'
+              }`}
+            >
+              Question-Wise Answers ({answers.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setDigitalViewMode('pages')}
+              className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all cursor-pointer ${
+                digitalViewMode === 'pages'
+                  ? 'bg-primary text-on-primary shadow-xs'
+                  : 'text-outline hover:text-on-surface'
+              }`}
+            >
+              Page-Wise Raw Text ({rawPages.length || 1})
+            </button>
+          </div>
+          {sheet.ocrProvider && (
+            <span className="text-[11px] font-bold text-outline px-2.5 py-1 rounded-lg bg-white dark:bg-surface-container border border-outline-variant/20">
+              Engine: <span className="text-on-surface uppercase">{sheet.ocrProvider}</span>
+            </span>
+          )}
+        </div>
+
+        {digitalViewMode === 'pages' ? (
+          <div className="space-y-3">
+            {rawPages.length > 0 ? (
+              rawPages.map((pg: any, pIdx: number) => {
+                const pNum = Number(pg.page_number || pg.pageNumber || pIdx + 1);
+                const pageRawText = pg.extractedText || pg.rawText || pg.raw_text || pg.originalOcrText || '';
+                const pageLayer = pg.textLayerType || pg.text_layer_type || (sheet.submissionType === 'DIGITAL' ? 'DIGITAL_PAD' : 'OCR');
+                const pageStatus = String(pg.processingStatus || pg.processing_status || 'COMPLETED').toUpperCase();
+                const pageConf = formatConfidencePct(pg.confidence);
+                const pageError = pg.error || pg.errorMessage || pg.error_message;
+                const isSelectedPage = pNum === currentPage;
+
+                return (
+                  <div
+                    key={pNum}
+                    className={`p-4 rounded-2xl border bg-white dark:bg-surface-container space-y-2.5 transition-all ${
+                      isSelectedPage ? 'border-primary ring-2 ring-primary/15' : 'border-outline-variant/25'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-outline-variant/15">
+                      <div className="flex items-center gap-2">
+                        <span className="px-2.5 py-0.5 rounded-lg bg-primary/10 text-primary text-xs font-black">
+                          Page {pNum}
+                        </span>
+                        <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-surface-container-high text-on-surface-variant">
+                          {String(pageLayer).replace(/_/g, ' ')}
+                        </span>
+                        {pg.provider && (
+                          <span className="text-[10px] font-semibold text-outline uppercase">
+                            via {pg.provider}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-bold text-outline">
+                          OCR Confidence: <strong className="text-on-surface">{pageConf}</strong>
+                        </span>
+                        <span
+                          className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${
+                            pageStatus === 'FAILED'
+                              ? 'bg-error/15 text-error'
+                              : pageStatus === 'COMPLETED'
+                                ? 'bg-success/15 text-success'
+                                : 'bg-warning/15 text-warning'
+                          }`}
+                        >
+                          {pageStatus}
+                        </span>
+                        {!isSplit && (
+                          <button
+                            type="button"
+                            onClick={() => handleSyncQuestion(pNum, 'side-by-side')}
+                            className="text-[11px] font-bold text-primary hover:underline cursor-pointer"
+                          >
+                            View Scan
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {pageError && (
+                      <div className="p-2.5 rounded-lg bg-error/10 border border-error/25 text-xs text-error font-semibold">
+                        OCR Error: {pageError}
+                      </div>
+                    )}
+
+                    <div className="p-3.5 rounded-xl bg-surface-container-low border border-outline-variant/15 font-mono text-xs text-on-surface whitespace-pre-wrap leading-relaxed">
+                      {pageRawText.trim()
+                        ? pageRawText
+                        : 'No raw text extracted for this page.'}
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="p-4 rounded-2xl border border-outline-variant/25 bg-white dark:bg-surface-container space-y-2">
+                <span className="text-xs font-bold uppercase text-outline">Full Extracted Document Text</span>
+                <div className="p-3.5 rounded-xl bg-surface-container-low border border-outline-variant/15 font-mono text-xs text-on-surface whitespace-pre-wrap leading-relaxed">
+                  {sheet.extractedText || sheet.digitizedText || 'No raw extracted text available.'}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : answers.map((ans: any, idx: number) => {
           const isCurrentPageMatch = ans.page_number === currentPage;
           const strokesList = ans.strokes || [];
           
@@ -499,6 +871,18 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
                       Page {ans.page_number}
                     </span>
                   )}
+                  {ans.provider && (
+                    <span className="text-[10px] text-primary bg-primary/10 px-2 py-0.5 rounded-full font-extrabold uppercase">
+                      {ans.provider}
+                    </span>
+                  )}
+                  {(ans.review_status === 'FACULTY_CORRECTED' ||
+                    ans.manual_correction_status === 'CORRECTED' ||
+                    ans.manualCorrectionStatus === 'CORRECTED') && (
+                    <span className="text-[10px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full font-extrabold uppercase">
+                      ✓ Faculty Verified OCR
+                    </span>
+                  )}
                   {typeof ans.confidence === 'number' && !isNaN(ans.confidence) && ans.confidence > 0 && (
                     <span
                       className={`text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider ${
@@ -522,49 +906,347 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
                 </p>
               )}
 
-              {/* Handwritten Canvas Drawing Renderer */}
+              {/* Handwritten Canvas Drawing Renderer + Generated High-Res OCR Image */}
               {strokesList && strokesList.length > 0 && (
-                <StrokeCanvas strokes={strokesList} questionNumber={ans.question_number} />
+                <StrokeCanvas
+                  strokes={strokesList}
+                  pages={ans.pages}
+                  questionNumber={ans.question_number}
+                  generatedOcrImageRef={ans.generated_ocr_image_reference || ans.generatedOcrImageReference}
+                  viewMode={canvasViewMode[String(ans.question_id || ans.question_number || idx)] || 'both'}
+                  onViewModeChange={(mode) =>
+                    setCanvasViewMode((prev) => ({
+                      ...prev,
+                      [String(ans.question_id || ans.question_number || idx)]: mode,
+                    }))
+                  }
+                />
               )}
 
-              {/* Transcribed Text */}
-              <div className="bg-surface-container-flat dark:bg-surface-container-flat p-4 rounded-xl border border-outline-variant/10">
-                <span className="text-[10px] font-bold text-outline block uppercase mb-1">
-                  {strokesList && strokesList.length > 0 ? 'Transcribed Answer Text' : 'OCR Digitized Text'}
-                </span>
-                <p className="text-on-surface font-body-md whitespace-pre-wrap leading-relaxed select-text font-serif italic text-sm">
-                  {(() => {
-                    const rawTxt = (
-                      ans.text ||
-                      ans.answer_text ||
-                      ans.recognizedText ||
-                      ans.extracted_text ||
-                      ans.extractedText ||
-                      ans.studentAnswer ||
-                      ans.answer ||
-                      ''
-                    ).trim();
-                    if (rawTxt.length > 0) {
-                      return `"${rawTxt}"`;
-                    }
-                    const hwrStatus = String(ans.hwrStatus || '').toUpperCase();
-                    if (isProcessing || hwrStatus === 'PENDING' || hwrStatus === 'PROCESSING') {
-                      return <span className="text-primary not-italic font-sans animate-pulse flex items-center gap-1.5"><span className="w-3 h-3 border-2 border-primary border-t-transparent rounded-full animate-spin"></span>Transcription pending...</span>;
-                    }
-                    if (hwrStatus === 'FAILED') {
-                      return <span className="text-error not-italic font-sans text-xs">Transcription failed.</span>;
-                    }
-                    if (strokesList && strokesList.length > 0) {
-                      return <span className="text-outline not-italic font-sans text-xs">No transcription available.</span>;
-                    }
-                    const isDigitalSheet = sheet.submissionType === 'DIGITAL' || sheet.submission_type === 'DIGITAL';
-                    if (isDigitalSheet) {
-                      return <span className="text-outline not-italic font-sans text-xs">No handwritten or text response submitted for this question.</span>;
-                    }
-                    return <span className="text-outline not-italic font-sans">No OCR text available for this answer.</span>;
-                  })()}
-                </p>
-              </div>
+              {/* Transcribed Text with Uncertain Word Highlighting & Faculty Correction */}
+              {(() => {
+                const qKey = String(ans.question_id || ans.questionId || ans.question_number || idx);
+                const rawTxt = (
+                  ans.verified_text ||
+                  ans.verifiedText ||
+                  ans.text ||
+                  ans.answer_text ||
+                  ans.recognizedText ||
+                  ans.extracted_text ||
+                  ans.extractedText ||
+                  ans.studentAnswer ||
+                  ans.answer ||
+                  ''
+                ).trim();
+                const origOcr = (ans.original_ocr_text || ans.originalOcrText || '').trim();
+                const suggOcr = (ans.suggested_corrected_text || ans.suggestedCorrectedText || '').trim();
+                const wordsMeta: any[] = Array.isArray(ans.word_confidence || ans.wordConfidence)
+                  ? (ans.word_confidence || ans.wordConfidence)
+                  : [];
+                const uncertainWords = wordsMeta.filter(
+                  (w: any) => Boolean(w?.uncertain) || (typeof w?.confidence === 'number' && (w.confidence > 1 ? w.confidence / 100 : w.confidence) < 0.80)
+                );
+                const editObj = ocrEditState[qKey] || {
+                  editing: false,
+                  text: rawTxt,
+                  saving: false,
+                  error: null,
+                  success: null,
+                };
+
+                return (
+                  <div className="bg-surface-container-flat dark:bg-surface-container-flat p-4 rounded-xl border border-outline-variant/15 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-bold text-outline uppercase">
+                          {strokesList && strokesList.length > 0 ? 'Transcribed Answer Text' : 'OCR Digitized Text'}
+                        </span>
+                        {uncertainWords.length > 0 && (
+                          <span className="text-[10px] font-bold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full flex items-center gap-1">
+                            <span className="material-symbols-outlined text-xs">warning</span>
+                            {uncertainWords.length} uncertain {uncertainWords.length === 1 ? 'word' : 'words'} (&lt;80% conf)
+                          </span>
+                        )}
+                      </div>
+
+                      {isFaculty && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOcrEditState((prev) => ({
+                              ...prev,
+                              [qKey]: {
+                                ...editObj,
+                                editing: !editObj.editing,
+                                text: editObj.editing ? editObj.text : rawTxt,
+                                error: null,
+                                success: null,
+                              },
+                            }))
+                          }
+                          className="text-[10px] font-extrabold text-primary hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-xs">
+                            {editObj.editing ? 'close' : 'edit_note'}
+                          </span>
+                          <span>{editObj.editing ? 'Cancel Edit' : 'Correct OCR Text'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Highlighted Transcription Display */}
+                    {!editObj.editing && (
+                      <div className="text-on-surface font-body-md whitespace-pre-wrap leading-relaxed select-text font-serif italic text-sm">
+                        {(() => {
+                          if (rawTxt.length > 0) {
+                            if (wordsMeta.length > 0) {
+                              let metaIdx = 0;
+                              const tokens = rawTxt.split(/(\s+)/);
+                              return (
+                                <span>
+                                  "
+                                  {tokens.map((tok: string, tIdx: number) => {
+                                    if (/^\s+$/.test(tok)) return <span key={tIdx}>{tok}</span>;
+                                    const cleanTok = tok.replace(/^[^\w]+|[^\w]+$/g, '').toLowerCase();
+                                    let matchedMeta: any = null;
+                                    for (let look = metaIdx; look < Math.min(metaIdx + 5, wordsMeta.length); look++) {
+                                      const wm = wordsMeta[look];
+                                      const wmClean = String(wm?.text || '').replace(/^[^\w]+|[^\w]+$/g, '').toLowerCase();
+                                      if (wmClean && (wmClean === cleanTok || cleanTok.includes(wmClean) || wmClean.includes(cleanTok))) {
+                                        matchedMeta = wm;
+                                        metaIdx = look + 1;
+                                        break;
+                                      }
+                                    }
+                                    if (!matchedMeta && metaIdx < wordsMeta.length) {
+                                      matchedMeta = wordsMeta[metaIdx];
+                                      metaIdx++;
+                                    }
+                                    const rawConf = typeof matchedMeta?.confidence === 'number'
+                                      ? (matchedMeta.confidence > 1 ? matchedMeta.confidence / 100 : matchedMeta.confidence)
+                                      : (ans.confidence ?? 0.92);
+                                    const isUncertain = Boolean(matchedMeta?.uncertain) || rawConf < 0.80;
+                                    if (isUncertain) {
+                                      return (
+                                        <span
+                                          key={tIdx}
+                                          title={`Low confidence word (${Math.round(rawConf * 100)}%) — hover or click 'Correct OCR Text' to verify`}
+                                          className="bg-amber-200/85 dark:bg-amber-500/30 text-amber-950 dark:text-amber-100 px-1.5 py-0.5 rounded border-b-2 border-amber-500 font-semibold not-italic cursor-help inline-flex items-center gap-1 mx-0.5"
+                                        >
+                                          <span>{tok}</span>
+                                          <span className="text-[9px] font-mono font-black text-amber-800 dark:text-amber-200">
+                                            {Math.round(rawConf * 100)}%
+                                          </span>
+                                        </span>
+                                      );
+                                    }
+                                    return <span key={tIdx}>{tok}</span>;
+                                  })}
+                                  "
+                                </span>
+                              );
+                            }
+                            return `"${rawTxt}"`;
+                          }
+                          const hwrStatus = String(ans.hwrStatus || '').toUpperCase();
+                          if (isProcessing || hwrStatus === 'PENDING' || hwrStatus === 'PROCESSING') {
+                            return (
+                              <span className="text-primary not-italic font-sans animate-pulse flex items-center gap-1.5">
+                                <span className="w-3 h-3 border-2 border-primary border-t-transparent rounded-full animate-spin"></span>
+                                Transcription pending...
+                              </span>
+                            );
+                          }
+                          if (hwrStatus === 'FAILED') {
+                            return <span className="text-error not-italic font-sans text-xs">Transcription failed.</span>;
+                          }
+                          if (strokesList && strokesList.length > 0) {
+                            return <span className="text-outline not-italic font-sans text-xs">No transcription available.</span>;
+                          }
+                          const isDigitalSheet = sheet.submissionType === 'DIGITAL' || sheet.submission_type === 'DIGITAL';
+                          if (isDigitalSheet) {
+                            return <span className="text-outline not-italic font-sans text-xs">No handwritten or text response submitted for this question.</span>;
+                          }
+                          return <span className="text-outline not-italic font-sans">No OCR text available for this answer.</span>;
+                        })()}
+                      </div>
+                    )}
+
+                    {/* Original OCR vs Suggested Contextual Correction Metadata */}
+                    {!editObj.editing && ((origOcr && origOcr !== rawTxt) || (suggOcr && suggOcr !== rawTxt)) && (
+                      <div className="pt-2 border-t border-outline-variant/15 grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                        {origOcr && origOcr !== rawTxt && (
+                          <div className="bg-white dark:bg-surface-container p-2 rounded-lg border border-outline-variant/20">
+                            <span className="text-[9px] font-extrabold uppercase text-outline block">Original Raw OCR</span>
+                            <p className="font-mono text-on-surface-variant mt-0.5">{origOcr}</p>
+                          </div>
+                        )}
+                        {suggOcr && suggOcr !== rawTxt && (
+                          <div className="bg-indigo-50/70 dark:bg-indigo-950/30 p-2 rounded-lg border border-indigo-200/60 flex items-start justify-between gap-2">
+                            <div>
+                              <span className="text-[9px] font-extrabold uppercase text-indigo-700 dark:text-indigo-300 block">
+                                Suggested Contextual Correction
+                              </span>
+                              <p className="font-mono text-indigo-950 dark:text-indigo-100 mt-0.5">{suggOcr}</p>
+                            </div>
+                            {isFaculty && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setOcrEditState((prev) => ({
+                                    ...prev,
+                                    [qKey]: { ...editObj, saving: true, error: null, success: null },
+                                  }));
+                                  try {
+                                    await answerSheetService.saveOcrCorrection(sheetId, {
+                                      questionId: ans.question_id || ans.questionId,
+                                      questionNumber: ans.question_number,
+                                      pageNumber: ans.page_number,
+                                      correctedText: suggOcr,
+                                      reEvaluate: true,
+                                    });
+                                    const refreshed: any = await (isFaculty
+                                      ? answerSheetService.getFacultySheetDetail(sheetId)
+                                      : answerSheetService.getStudentSheetDetail(sheetId));
+                                    if (refreshed.data) setSheet(refreshed.data);
+                                    setOcrEditState((prev) => ({
+                                      ...prev,
+                                      [qKey]: {
+                                        editing: false,
+                                        text: suggOcr,
+                                        saving: false,
+                                        error: null,
+                                        success: 'Applied suggested OCR correction!',
+                                      },
+                                    }));
+                                  } catch (err: any) {
+                                    setOcrEditState((prev) => ({
+                                      ...prev,
+                                      [qKey]: {
+                                        ...editObj,
+                                        saving: false,
+                                        error: err.response?.data?.message || err.message || 'Failed to apply correction',
+                                        success: null,
+                                      },
+                                    }));
+                                  }
+                                }}
+                                className="px-2 py-1 bg-indigo-600 text-white text-[10px] font-bold rounded-md shrink-0 hover:bg-indigo-700 cursor-pointer"
+                              >
+                                Apply
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Faculty Inline OCR Correction Editor */}
+                    {isFaculty && editObj.editing && (
+                      <div className="space-y-2 pt-1">
+                        <textarea
+                          rows={3}
+                          value={editObj.text}
+                          onChange={(e) =>
+                            setOcrEditState((prev) => ({
+                              ...prev,
+                              [qKey]: { ...editObj, text: e.target.value, error: null },
+                            }))
+                          }
+                          placeholder="Enter verified transcription for this student answer..."
+                          className="w-full p-2.5 text-xs font-mono bg-white dark:bg-surface-container border border-primary/40 rounded-lg text-on-surface focus:outline-none focus:ring-2 focus:ring-primary/20"
+                        />
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {origOcr && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOcrEditState((prev) => ({
+                                    ...prev,
+                                    [qKey]: { ...editObj, text: origOcr },
+                                  }))
+                                }
+                                className="px-2 py-1 text-[10px] font-bold bg-surface-container-high text-on-surface rounded hover:bg-surface-container-highest cursor-pointer"
+                              >
+                                Restore Raw OCR
+                              </button>
+                            )}
+                            {suggOcr && suggOcr !== origOcr && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOcrEditState((prev) => ({
+                                    ...prev,
+                                    [qKey]: { ...editObj, text: suggOcr },
+                                  }))
+                                }
+                                className="px-2 py-1 text-[10px] font-bold bg-indigo-50 text-indigo-700 rounded hover:bg-indigo-100 cursor-pointer"
+                              >
+                                Use Suggested Correction
+                              </button>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={editObj.saving}
+                            onClick={async () => {
+                              setOcrEditState((prev) => ({
+                                ...prev,
+                                [qKey]: { ...editObj, saving: true, error: null, success: null },
+                              }));
+                              try {
+                                await answerSheetService.saveOcrCorrection(sheetId, {
+                                  questionId: ans.question_id || ans.questionId,
+                                  questionNumber: ans.question_number,
+                                  pageNumber: ans.page_number,
+                                  correctedText: editObj.text,
+                                  reEvaluate: true,
+                                });
+                                const refreshed: any = await (isFaculty
+                                  ? answerSheetService.getFacultySheetDetail(sheetId)
+                                  : answerSheetService.getStudentSheetDetail(sheetId));
+                                if (refreshed.data) setSheet(refreshed.data);
+                                setOcrEditState((prev) => ({
+                                  ...prev,
+                                  [qKey]: {
+                                    editing: false,
+                                    text: editObj.text,
+                                    saving: false,
+                                    error: null,
+                                    success: 'Verified OCR saved & AI re-evaluation queued!',
+                                  },
+                                }));
+                              } catch (err: any) {
+                                setOcrEditState((prev) => ({
+                                  ...prev,
+                                  [qKey]: {
+                                    ...editObj,
+                                    saving: false,
+                                    error: err.response?.data?.message || err.message || 'Failed to save OCR correction',
+                                    success: null,
+                                  },
+                                }));
+                              }
+                            }}
+                            className="px-3 py-1.5 bg-primary text-on-primary text-xs font-extrabold rounded-lg shadow-2xs hover:bg-primary/95 disabled:opacity-50 cursor-pointer flex items-center gap-1"
+                          >
+                            <span className="material-symbols-outlined text-xs">check</span>
+                            <span>{editObj.saving ? 'Saving...' : 'Save Verified OCR & Re-Evaluate'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {editObj.error && (
+                      <p className="text-[11px] font-bold text-error">{editObj.error}</p>
+                    )}
+                    {editObj.success && (
+                      <p className="text-[11px] font-bold text-success">{editObj.success}</p>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* AI Evaluation Card & Faculty Review Panel */}
               {(() => {
@@ -586,7 +1268,7 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
                             AI Score: <strong className="text-primary text-sm font-black">{aiEval.marksAwarded ?? aiEval.marks ?? ans.aiMarks ?? 0}</strong> / {ans.max_marks || 10}
                           </span>
                           <span className="text-xs font-bold text-outline bg-surface-container-high px-2 py-0.5 rounded-full">
-                            Confidence: {Math.round(((aiEval.confidence ?? ans.confidence) || 0.9) * 100)}%
+                            Confidence: {formatConfidencePct(aiEval.confidence ?? ans.confidence)}
                           </span>
                         </div>
                       </div>
@@ -666,6 +1348,7 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
                     </div>
 
                     {/* Faculty Review Panel */}
+                    {isFaculty && (
                     <div className="bg-white dark:bg-surface-container p-4 rounded-xl border border-outline-variant/30 space-y-3">
                       <div className="flex flex-wrap justify-between items-center gap-2">
                         <div className="flex items-center gap-2">
@@ -880,6 +1563,7 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
                         </button>
                       </div>
                     </div>
+                    )}
                   </div>
                 );
               })()}
@@ -912,15 +1596,46 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <div className="text-right hidden sm:block">
-            <p className="text-[10px] text-outline font-bold uppercase">Pipeline State</p>
-            <p className="text-sm font-semibold text-success font-display">Ingestion Active</p>
-          </div>
-          <span className="text-xs font-black bg-success/15 text-success px-4 py-1.5 rounded-full uppercase tracking-wider">
-            {sheet.processing_status.replace('_', ' ')}
-          </span>
-        </div>
+        {(() => {
+          const rawStatus = String(
+            sheet.processing_status || sheet.processingStatus || sheet.ocrStatus || 'UPLOADED'
+          ).toUpperCase();
+          const isFailedState = rawStatus === 'FAILED' || String(sheet.ocrStatus || '').toUpperCase() === 'FAILED';
+          const isCompletedState = rawStatus === 'COMPLETED' || rawStatus === 'OCR_COMPLETED' || rawStatus === 'EVALUATED';
+          const isPartialState = rawStatus === 'PARTIAL';
+
+          const stageLabel = isFailedState
+            ? 'OCR Pipeline Failed'
+            : isCompletedState
+            ? 'Digitization Complete'
+            : isPartialState
+            ? 'Partial Extraction'
+            : sheet.current_step || 'Ingestion Active';
+
+          const textClass = isFailedState
+            ? 'text-error'
+            : isCompletedState
+            ? 'text-success'
+            : 'text-warning';
+
+          const badgeClass = isFailedState
+            ? 'bg-error/15 text-error border border-error/30'
+            : isCompletedState
+            ? 'bg-success/15 text-success border border-success/30'
+            : 'bg-warning/15 text-warning border border-warning/30';
+
+          return (
+            <div className="flex items-center gap-3">
+              <div className="text-right hidden sm:block">
+                <p className="text-[10px] text-outline font-bold uppercase">Pipeline State</p>
+                <p className={`text-sm font-semibold font-display ${textClass}`}>{stageLabel}</p>
+              </div>
+              <span className={`text-xs font-black px-4 py-1.5 rounded-full uppercase tracking-wider ${badgeClass}`}>
+                {rawStatus.replace(/_/g, ' ')}
+              </span>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Phase 3E: Evaluation Summary Panel & Finalization Banner (Faculty View) */}
@@ -964,6 +1679,10 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
         const aiPercentage = maxTotal > 0 ? Math.round((aiTotal / maxTotal) * 10000) / 100 : 0;
         const progressPercent = totalQCount > 0 ? Math.round((reviewedCount / totalQCount) * 100) : 0;
         const isFinalized = sheet.evaluationStatus === 'finalized' || sheet.finalEvaluation?.status === 'finalized' || sheet.submissionStatus === 'Published';
+        const isPipelineFailed =
+          String(sheet.processing_status || sheet.processingStatus || '').toUpperCase() === 'FAILED' ||
+          String(sheet.ocrStatus || '').toUpperCase() === 'FAILED';
+        const canFinalize = !isFinalized && !isPipelineFailed && totalQCount > 0 && pendingCount === 0;
         const diffMarks = Math.round((totalObtained - aiTotal) * 100) / 100;
 
         return (
@@ -979,6 +1698,16 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
                   <span className="inline-flex items-center gap-1.5 text-xs font-black bg-success/15 text-success px-4 py-2 rounded-full uppercase tracking-wider border border-success/30">
                     <span className="material-symbols-outlined text-base">verified</span>
                     <span>Evaluation Finalized</span>
+                  </span>
+                ) : isPipelineFailed ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-black bg-error/15 text-error px-4 py-2 rounded-full uppercase tracking-wider border border-error/30">
+                    <span className="material-symbols-outlined text-base">error</span>
+                    <span>Pipeline Failed — OCR Required</span>
+                  </span>
+                ) : totalQCount === 0 ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-black bg-warning/15 text-warning px-4 py-2 rounded-full uppercase tracking-wider border border-warning/30">
+                    <span className="material-symbols-outlined text-base">hourglass_empty</span>
+                    <span>Awaiting Digitized Questions</span>
                   </span>
                 ) : (
                   <span className={`inline-flex items-center gap-1.5 text-xs font-black px-4 py-2 rounded-full uppercase tracking-wider border ${
@@ -1084,7 +1813,17 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
                   </div>
                 ) : (
                   <div className="text-xs text-outline font-semibold">
-                    {pendingCount > 0 ? (
+                    {isPipelineFailed ? (
+                      <span className="text-error font-bold flex items-center gap-1">
+                        <span className="material-symbols-outlined text-sm">error</span>
+                        OCR failed before question segmentation. Retry OCR once the OCR engine/Textract credentials are ready.
+                      </span>
+                    ) : totalQCount === 0 ? (
+                      <span className="text-warning font-bold flex items-center gap-1">
+                        <span className="material-symbols-outlined text-sm">hourglass_empty</span>
+                        No digitized questions are available to finalize yet.
+                      </span>
+                    ) : pendingCount > 0 ? (
                       <span className="text-warning font-bold flex items-center gap-1">
                         <span className="material-symbols-outlined text-sm">warning</span>
                         {pendingCount} question(s) still require faculty review before finalization.
@@ -1101,7 +1840,7 @@ const StrokeCanvas: React.FC<{ strokes: any[]; questionNumber?: string; height?:
                 {!isFinalized && (
                   <button
                     type="button"
-                    disabled={pendingCount > 0}
+                    disabled={!canFinalize}
                     onClick={() => setShowFinalizeModal(true)}
                     className="px-6 py-2.5 bg-primary text-on-primary hover:bg-primary/95 font-extrabold text-xs rounded-xl shadow-md transition-all active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2"
                   >

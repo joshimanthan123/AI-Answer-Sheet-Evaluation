@@ -10,8 +10,19 @@ import logger from "../utils/logger.js";
 import facultyReviewService from "../services/facultyReview.service.js";
 
 export const getFacultyDashboard = asyncHandler(async (req, res) => {
-  const result = await dashboardService.getFacultyDashboard(req.user._id);
+  const result = await dashboardService.getFacultyDashboard(req.user._id, {
+    subjectId: req.query.subjectId || undefined,
+  });
   return sendSuccess(res, STATUS_CODES.OK, "Faculty dashboard retrieved successfully", result);
+});
+
+export const getFacultyProfile = asyncHandler(async (req, res) => {
+  const User = (await import("../models/User.js")).default;
+  const user = await User.findById(req.user._id).select("-password").lean();
+  if (!user) {
+    throw new ApiError(STATUS_CODES.NOT_FOUND, "User not found.");
+  }
+  return sendSuccess(res, STATUS_CODES.OK, "Faculty profile retrieved successfully", { user });
 });
 
 export const getFacultySubmissions = asyncHandler(async (req, res) => {
@@ -21,7 +32,13 @@ export const getFacultySubmissions = asyncHandler(async (req, res) => {
 
   if (req.user.role === "faculty") {
     const Exam = (await import("../models/Exam.js")).default;
-    const facultyExams = await Exam.find({ createdBy: req.user._id, isDeleted: false }).select("_id");
+    const Subject = (await import("../models/Subject.js")).default;
+    const facultySubjects = await Subject.find({ faculty: req.user._id, isDeleted: false }).select("_id");
+    const subjectIds = facultySubjects.map((s) => s._id);
+    const facultyExams = await Exam.find({
+      $or: [{ createdBy: req.user._id }, { subject: { $in: subjectIds } }],
+      isDeleted: false,
+    }).select("_id");
     const facultyExamIds = facultyExams.map((e) => e._id);
     mongoQuery.$or = [{ facultyId: req.user._id }, { exam: { $in: facultyExamIds } }];
   }
@@ -197,7 +214,10 @@ export const updateFacultyProfile = asyncHandler(async (req, res) => {
   user.email = normalizedEmail;
   await user.save();
 
-  return sendSuccess(res, STATUS_CODES.OK, "Profile updated successfully.", { user });
+  const safeUser = user.toObject ? user.toObject() : { ...user };
+  delete safeUser.password;
+
+  return sendSuccess(res, STATUS_CODES.OK, "Profile updated successfully.", { user: safeUser });
 });
 
 export const changeFacultyPassword = asyncHandler(async (req, res) => {
@@ -340,6 +360,7 @@ export const finalizeStudentEvaluation = asyncHandler(async (req, res) => {
 
 export default {
   getFacultyDashboard,
+  getFacultyProfile,
   getFacultySubmissions,
   getFacultyReviewQueue,
   publishResults,

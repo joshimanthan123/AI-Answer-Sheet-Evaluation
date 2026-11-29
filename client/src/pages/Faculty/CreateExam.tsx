@@ -4,6 +4,7 @@ import { useNotifications } from '../../context/NotificationContext';
 import { subjectService } from '../../services/subject.service';
 import { examService } from '../../services/exam.service';
 import { Subject } from '../../types';
+import { getErrorMessage } from '../../utils/fileDownload';
 
 export interface RubricItemInput {
   _id?: string;
@@ -27,14 +28,18 @@ interface QuestionInput {
   isCollapsed: boolean;
 }
 
-// Simulated active pool of question bank questions for importing
-const mockBankQuestions = [
-  { id: 'q-ds-1', text: 'Define Time Complexity and give an example of O(n log n) runtime complexity.', weight: 10, expectedConcept: 'Computational time, Heap/Merge sort example', bloomsLevel: 'Remember', difficulty: 'Easy', questionType: 'Descriptive' },
-  { id: 'q-ds-2', text: 'Explain the structural differences between a Stack and a Queue.', weight: 10, expectedConcept: 'LIFO vs FIFO structures', bloomsLevel: 'Understand', difficulty: 'Easy', questionType: 'Descriptive' },
-  { id: 'q-ds-3', text: 'Write a pseudocode for Binary Search on a sorted array.', weight: 15, expectedConcept: 'Divide & Conquer binary search indices', bloomsLevel: 'Apply', difficulty: 'Medium', questionType: 'Long Answer' },
-  { id: 'q-ds-4', text: 'Which data structure uses LIFO order?', weight: 5, expectedConcept: 'Stack, push, pop', bloomsLevel: 'Remember', difficulty: 'Easy', questionType: 'MCQ' },
-  { id: 'q-ds-5', text: 'A binary tree has at most two children per node.', weight: 5, expectedConcept: 'Binary tree definition', bloomsLevel: 'Remember', difficulty: 'Easy', questionType: 'True/False' },
-];
+interface BankQuestionItem {
+  id: string;
+  text: string;
+  weight: number;
+  expectedConcept: string;
+  bloomsLevel: string;
+  difficulty: string;
+  questionType: string;
+  rubric: string;
+  modelAnswer: string;
+  sourceExamTitle: string;
+}
 
 export const CreateExam: React.FC = () => {
   const { addToast } = useNotifications();
@@ -89,13 +94,41 @@ export const CreateExam: React.FC = () => {
   const [answerKeyFile, setAnswerKeyFile] = useState<File | null>(null);
   const [lastAutoSave, setLastAutoSave] = useState<string | null>(null);
   const [showBackupBanner, setShowBackupBanner] = useState(false);
+  const [bankQuestions, setBankQuestions] = useState<BankQuestionItem[]>([]);
 
-  // Load subjects & load exam details if in edit mode
+  // Load subjects, real reusable question pool from faculty exams, & exam details if in edit mode
   useEffect(() => {
     subjectService.getSubjects().then((subs) => {
       setSubjects(subs);
       if (subs.length > 0 && !isEditMode) setSubjectId(subs[0].id);
-    });
+    }).catch(() => {});
+
+    examService.getExams().then((existingExams) => {
+      const seen = new Set<string>();
+      const collected: BankQuestionItem[] = [];
+      (existingExams || []).forEach((ex: any) => {
+        (ex.questions || []).forEach((q: any, idx: number) => {
+          const text = String(q.questionText || '').trim();
+          if (!text) return;
+          const dedupeKey = text.toLowerCase();
+          if (seen.has(dedupeKey)) return;
+          seen.add(dedupeKey);
+          collected.push({
+            id: `${ex.id || ex._id}-q-${q._id || q.questionNumber || idx}`,
+            text,
+            weight: Number(q.maximumMarks || q.maxMarks || 10),
+            expectedConcept: Array.isArray(q.keywords) ? q.keywords.join(', ') : (q.keywords || ''),
+            bloomsLevel: q.bloomsLevel || 'Understand',
+            difficulty: q.difficulty || 'Medium',
+            questionType: q.questionType || 'Descriptive',
+            rubric: q.rubric || '',
+            modelAnswer: q.modelAnswer || '',
+            sourceExamTitle: ex.title || 'Previous Exam',
+          });
+        });
+      });
+      setBankQuestions(collected);
+    }).catch(() => setBankQuestions([]));
 
     if (isEditMode) {
       examService.getExamById(id!).then((ex) => {
@@ -299,7 +332,7 @@ export const CreateExam: React.FC = () => {
 
   // Question Import Handler
   const handleImportSelected = () => {
-    const selections = mockBankQuestions.filter(q => selectedImportIds.includes(q.id));
+    const selections = bankQuestions.filter(q => selectedImportIds.includes(q.id));
     const importedQs: QuestionInput[] = selections.map((sq, idx) => ({
       tempId: `q-import-${sq.id}-${questions.length + idx}`,
       questionNumber: questions.length + idx + 1,
@@ -309,14 +342,14 @@ export const CreateExam: React.FC = () => {
       difficulty: sq.difficulty as any,
       bloomsLevel: sq.bloomsLevel as any,
       keywords: sq.expectedConcept,
-      rubric: '',
-      modelAnswer: '',
+      rubric: sq.rubric || '',
+      modelAnswer: sq.modelAnswer || '',
       isCollapsed: false,
     }));
     setQuestions([...questions, ...importedQs]);
     setIsImportDrawerOpen(false);
     setSelectedImportIds([]);
-    addToast(`${importedQs.length} questions successfully imported into exam!`, 'success');
+    addToast(`${importedQs.length} questions imported from previous exams!`, 'success');
   };
 
   // Publish Checklist validations
@@ -417,12 +450,12 @@ export const CreateExam: React.FC = () => {
       navigate('/faculty/exams');
     } catch (err: any) {
       console.error('Save exam failed:', err);
-      const errMsg = err.response?.data?.message || err.message || 'Server error occurred.';
+      const errMsg = getErrorMessage(err, 'Server error occurred.');
       addToast(`Failed to save exam: ${errMsg}`, 'error');
     }
   };
 
-  // Simulated Answer Key file pick
+  // Reference Answer Key file pick
   const handleAnswerKeyDrop = (e: React.DragEvent) => {
     e.preventDefault();
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
@@ -431,9 +464,12 @@ export const CreateExam: React.FC = () => {
     }
   };
 
-  // Filter bank questions
-  const filteredBank = mockBankQuestions.filter(q => {
-    const matchesSearch = q.text.toLowerCase().includes(searchTerm.toLowerCase());
+  // Filter bank questions from real prior exams
+  const filteredBank = bankQuestions.filter(q => {
+    const matchesSearch =
+      q.text.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      q.expectedConcept.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      q.sourceExamTitle.toLowerCase().includes(searchTerm.toLowerCase());
     const matchesDiff = !selectedDifficulty || q.difficulty === selectedDifficulty;
     return matchesSearch && matchesDiff;
   });

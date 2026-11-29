@@ -8,6 +8,13 @@ import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import Button from '../../components/ui/Button';
 import Input from '../../components/ui/Input';
 import { AnswerSheetViewer } from '../../components/AnswerSheetViewer';
+import { getErrorMessage } from '../../utils/fileDownload';
+
+const formatConfidenceLabel = (raw?: number): string => {
+  if (typeof raw !== 'number' || Number.isNaN(raw)) return 'N/A';
+  const pct = raw <= 1 ? raw * 100 : raw;
+  return `${Math.round(Math.min(100, Math.max(0, pct)))}%`;
+};
 
 interface EvaluationQuestionDetail {
   _id?: string;
@@ -57,6 +64,8 @@ export const FacultyManualEvaluation: React.FC = () => {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [finalizing, setFinalizing] = useState(false);
   const [reEvaluating, setReEvaluating] = useState(false);
+  const [retryingOcr, setRetryingOcr] = useState(false);
+  const [showReEvalConfirm, setShowReEvalConfirm] = useState(false);
 
   // Accordion active index
   const [activeQuestionIdx, setActiveQuestionIdx] = useState<number | null>(0);
@@ -64,6 +73,9 @@ export const FacultyManualEvaluation: React.FC = () => {
   // Form states matching current active question
   const [overrideScore, setOverrideScore] = useState<string>('');
   const [facultyFeedback, setFacultyFeedback] = useState<string>('');
+  const [editingOcrIdx, setEditingOcrIdx] = useState<number | null>(null);
+  const [ocrDraftText, setOcrDraftText] = useState<string>('');
+  const [savingOcr, setSavingOcr] = useState<boolean>(false);
 
   const loadData = async () => {
     if (!sheetId) return;
@@ -77,7 +89,7 @@ export const FacultyManualEvaluation: React.FC = () => {
         const examId = typeof sheetObj.exam === 'object' ? sheetObj.exam._id || sheetObj.exam.id : sheetObj.exam;
         const examObj = await examService.getExamById(examId);
 
-        const evalObj = await evaluationService.getEvaluationByAnswerSheetId(sheetId);
+        const evalObj = await evaluationService.getEvaluationByAnswerSheetId(sheetId).catch(() => null);
         setEvaluation(evalObj);
 
         if (evalObj && evalObj.questions) {
@@ -90,21 +102,21 @@ export const FacultyManualEvaluation: React.FC = () => {
               maxMarks: matchQ ? matchQ.maximumMarks : 10,
             };
           });
-          // Sort by question number
           resolvedQuestions.sort((a: any, b: any) => (a.questionNumber || 0) - (b.questionNumber || 0));
           setQuestions(resolvedQuestions);
 
-          // Populate initial form inputs for the first question
           if (resolvedQuestions.length > 0) {
             const first = resolvedQuestions[0];
             setOverrideScore(String(first.finalAwardedMarks !== undefined ? first.finalAwardedMarks : first.aiMarks));
             setFacultyFeedback(first.facultyComment || '');
           }
+        } else {
+          setQuestions([]);
         }
       }
     } catch (err: any) {
       console.error(err);
-      addToast(err.response?.data?.message || 'Failed to load evaluation details.', 'error');
+      addToast(getErrorMessage(err, 'Failed to load evaluation details.'), 'error');
     } finally {
       setLoading(false);
     }
@@ -169,7 +181,7 @@ export const FacultyManualEvaluation: React.FC = () => {
       }
     } catch (err: any) {
       console.error(err);
-      addToast(err.response?.data?.message || 'Failed to override question marks.', 'error');
+      addToast(getErrorMessage(err, 'Failed to override question marks.'), 'error');
     } finally {
       setSavingId(null);
     }
@@ -181,32 +193,47 @@ export const FacultyManualEvaluation: React.FC = () => {
       setFinalizing(true);
       await evaluationService.finalizeEvaluation(evaluation._id);
       addToast('Evaluation scores locked and finalized successfully.', 'success');
-      // Navigate back to the exam's answer sheets list
       const examId = typeof sheet.exam === 'object' ? sheet.exam._id || sheet.exam.id : sheet.exam;
       navigate(`/faculty/exams/${examId}/answer-sheets`);
     } catch (err: any) {
       console.error(err);
-      addToast(err.response?.data?.message || 'Failed to finalize evaluation.', 'error');
+      addToast(getErrorMessage(err, 'Failed to finalize evaluation.'), 'error');
     } finally {
       setFinalizing(false);
     }
   };
 
-  const handleReEvaluate = async () => {
+  const executeReEvaluate = async () => {
     if (!sheetId) return;
-    if (!window.confirm('Are you sure you want to reset all overrides and trigger AI re-evaluation?')) return;
+    setShowReEvalConfirm(false);
     try {
       setReEvaluating(true);
-      await evaluationService.reEvaluate(sheetId);
-      addToast('AI re-evaluation triggered. Reloading workspace in a moment...', 'success');
-      setTimeout(() => {
-        loadData();
-        setReEvaluating(false);
-      }, 3000);
+      if (evaluation) {
+        await evaluationService.reEvaluate(sheetId);
+      } else {
+        await evaluationService.startEvaluation(sheetId);
+      }
+      addToast('AI evaluation pipeline triggered. Reloading workspace...', 'success');
+      await loadData();
     } catch (err: any) {
       console.error(err);
-      addToast(err.response?.data?.message || 'Failed to trigger re-evaluation.', 'error');
+      addToast(getErrorMessage(err, 'Failed to trigger AI evaluation.'), 'error');
+    } finally {
       setReEvaluating(false);
+    }
+  };
+
+  const handleRetryOcr = async () => {
+    if (!sheetId) return;
+    try {
+      setRetryingOcr(true);
+      await answerSheetService.retryAnswerSheet(sheetId);
+      addToast('OCR extraction retry triggered.', 'success');
+      await loadData();
+    } catch (err: any) {
+      addToast(getErrorMessage(err, 'Failed to retry OCR extraction.'), 'error');
+    } finally {
+      setRetryingOcr(false);
     }
   };
 
@@ -253,13 +280,13 @@ export const FacultyManualEvaluation: React.FC = () => {
 
           <div className="flex gap-2">
             <Button
-              onClick={handleReEvaluate}
+              onClick={() => (evaluation ? setShowReEvalConfirm(true) : executeReEvaluate())}
               isLoading={reEvaluating}
               variant="outline"
               size="md"
-              title="Reset manual overrides and re-evaluate via AI"
+              title={evaluation ? 'Reset manual overrides and re-evaluate via AI' : 'Start AI evaluation'}
             >
-              Re-Evaluate
+              {evaluation ? 'Re-Evaluate' : 'Run AI Evaluation'}
             </Button>
             <Button 
               onClick={handleFinalize} 
@@ -299,9 +326,26 @@ export const FacultyManualEvaluation: React.FC = () => {
 
           <div className="flex-grow overflow-y-auto custom-scrollbar p-6 space-y-4">
             {questions.length === 0 ? (
-              <div className="text-center py-16 space-y-2">
-                <span className="material-symbols-outlined text-3xl text-outline-variant">error_outline</span>
-                <p className="text-xs text-outline italic">No question-wise AI evaluation results found.</p>
+              <div className="text-center py-12 px-4 space-y-4">
+                <span className="material-symbols-outlined text-4xl text-outline-variant">assignment_late</span>
+                <div className="space-y-1">
+                  <p className="text-sm font-bold text-on-surface">
+                    {sheet?.processingStatus === 'failed' || sheet?.ocrStatus === 'FAILED'
+                      ? 'OCR Extraction Failed'
+                      : 'AI Evaluation Not Completed Yet'}
+                  </p>
+                  <p className="text-xs text-outline max-w-md mx-auto">
+                    {sheet?.errorMessage || 'You can inspect the uploaded answer sheet pages and raw extracted text on the left panel, retry OCR if needed, or launch the AI evaluation pipeline.'}
+                  </p>
+                </div>
+                <div className="flex items-center justify-center gap-3 pt-2">
+                  <Button onClick={handleRetryOcr} isLoading={retryingOcr} variant="outline" size="sm">
+                    Retry OCR
+                  </Button>
+                  <Button onClick={executeReEvaluate} isLoading={reEvaluating} variant="primary" size="sm">
+                    Run AI Evaluation
+                  </Button>
+                </div>
               </div>
             ) : (
               questions.map((q, idx) => {
@@ -352,59 +396,158 @@ export const FacultyManualEvaluation: React.FC = () => {
                         <div className="grid grid-cols-1 gap-4">
                           {/* OCR Transcribed Student Response */}
                           <div className="flex flex-col gap-1.5">
-                            <label className="font-bold text-[10px] text-outline uppercase select-none">
-                              {sheet?.submissionType === 'DIGITAL' || sheet?.submission_type === 'DIGITAL' ? 'Student Response' : 'OCR Digitized Text'}
-                            </label>
-                            <div className="w-full px-4 py-3 border border-outline-variant/30 rounded-xl bg-surface-container-lowest text-xs text-on-surface-variant font-semibold leading-relaxed min-h-[60px]">
-                              {(() => {
-                                const qObj: any = q;
-                                const qIdStr = String(qObj.questionId?._id || qObj.questionId || '');
-                                const sheetAns = sheet?.answers?.find((a: any) => 
-                                  String(a.questionId?._id || a.questionId || '') === qIdStr ||
-                                  (qObj.questionNumber && String(a.questionNumber || a.question_number || '').replace(/\D/g, '') === String(qObj.questionNumber).replace(/\D/g, ''))
-                                ) || sheet?.digital_answers?.find((da: any) =>
-                                  String(da.question_id?._id || da.question_id || da.questionId || '') === qIdStr ||
-                                  (qObj.questionNumber && String(da.question_number || da.questionNumber || '').replace(/\D/g, '') === String(qObj.questionNumber).replace(/\D/g, ''))
-                                );
-                                const rawTxt = (
-                                  qObj.recognizedText ||
-                                  qObj.studentAnswer ||
-                                  qObj.studentAnswerText ||
-                                  qObj.text ||
-                                  qObj.answer_text ||
-                                  qObj.answer ||
-                                  sheetAns?.recognizedText ||
-                                  sheetAns?.extractedText ||
-                                  sheetAns?.text ||
-                                  sheetAns?.answer_text ||
-                                  sheetAns?.studentAnswer ||
-                                  sheetAns?.answer ||
-                                  ''
-                                ).trim();
-                                if (rawTxt) return `"${rawTxt}"`;
-                                const hwrStatus = String(sheetAns?.hwrStatus || '').toUpperCase();
-                                const status = String(sheet?.processing_status || sheet?.processingStatus || sheet?.ocrStatus || '').toUpperCase();
-                                const isProcessing = ['QUEUED', 'PROCESSING', 'PREPROCESSING', 'OCR_PROCESSING', 'SEGMENTING', 'HWR PROCESSING', 'UPLOADED'].includes(status) || hwrStatus === 'PENDING' || hwrStatus === 'PROCESSING';
-                                if (isProcessing) {
-                                  return <span className="text-primary not-italic font-sans animate-pulse">Transcription pending...</span>;
-                                }
-                                if (hwrStatus === 'FAILED') {
-                                  return <span className="text-error not-italic font-sans">Transcription failed.</span>;
-                                }
-                                const hasStrokes = Boolean(
-                                  sheetAns?.strokes?.length > 0 ||
-                                  (sheetAns?.handwrittenData && typeof sheetAns.handwrittenData === 'string' && sheetAns.handwrittenData.includes('points'))
-                                );
-                                const isDigital = sheet?.submissionType === 'DIGITAL' || sheet?.submission_type === 'DIGITAL';
-                                if (hasStrokes) {
-                                  return <span className="italic text-outline">No transcription available</span>;
-                                }
-                                if (isDigital) {
-                                  return <span className="italic text-outline">No response submitted for this question.</span>;
-                                }
-                                return <span className="italic text-outline">No OCR text available for this answer.</span>;
-                              })()}
-                            </div>
+                            {(() => {
+                              const qObj: any = q;
+                              const qIdStr = String(qObj.questionId?._id || qObj.questionId || '');
+                              const sheetAns = sheet?.answers?.find((a: any) => 
+                                String(a.questionId?._id || a.questionId || '') === qIdStr ||
+                                (qObj.questionNumber && String(a.questionNumber || a.question_number || '').replace(/\D/g, '') === String(qObj.questionNumber).replace(/\D/g, ''))
+                              ) || sheet?.digital_answers?.find((da: any) =>
+                                String(da.question_id?._id || da.question_id || da.questionId || '') === qIdStr ||
+                                (qObj.questionNumber && String(da.question_number || da.questionNumber || '').replace(/\D/g, '') === String(qObj.questionNumber).replace(/\D/g, ''))
+                              );
+                              const rawTxt = (
+                                sheetAns?.verified_text ||
+                                sheetAns?.verifiedText ||
+                                qObj.recognizedText ||
+                                qObj.studentAnswer ||
+                                qObj.studentAnswerText ||
+                                qObj.text ||
+                                qObj.answer_text ||
+                                qObj.answer ||
+                                sheetAns?.recognizedText ||
+                                sheetAns?.extractedText ||
+                                sheetAns?.text ||
+                                sheetAns?.answer_text ||
+                                sheetAns?.studentAnswer ||
+                                sheetAns?.answer ||
+                                ''
+                              ).trim();
+                              const wordsMeta: any[] = Array.isArray(sheetAns?.word_confidence || sheetAns?.wordConfidence)
+                                ? (sheetAns.word_confidence || sheetAns.wordConfidence)
+                                : [];
+
+                              return (
+                                <>
+                                  <div className="flex items-center justify-between">
+                                    <label className="font-bold text-[10px] text-outline uppercase select-none">
+                                      {sheet?.submissionType === 'DIGITAL' || sheet?.submission_type === 'DIGITAL' ? 'Student Response' : 'OCR Digitized Text'}
+                                    </label>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (editingOcrIdx === idx) {
+                                          setEditingOcrIdx(null);
+                                        } else {
+                                          setEditingOcrIdx(idx);
+                                          setOcrDraftText(rawTxt);
+                                        }
+                                      }}
+                                      className="text-[10px] font-bold text-primary hover:underline cursor-pointer"
+                                    >
+                                      {editingOcrIdx === idx ? 'Cancel' : 'Edit OCR Text'}
+                                    </button>
+                                  </div>
+
+                                  {editingOcrIdx === idx ? (
+                                    <div className="space-y-2">
+                                      <textarea
+                                        rows={3}
+                                        value={ocrDraftText}
+                                        onChange={(e) => setOcrDraftText(e.target.value)}
+                                        className="w-full p-2.5 text-xs font-mono border border-primary/40 rounded-xl bg-white dark:bg-surface-container text-on-surface"
+                                      />
+                                      <div className="flex justify-end">
+                                        <Button
+                                          size="sm"
+                                          variant="primary"
+                                          isLoading={savingOcr}
+                                          onClick={async () => {
+                                            if (!sheetId) return;
+                                            try {
+                                              setSavingOcr(true);
+                                              await answerSheetService.saveOcrCorrection(sheetId, {
+                                                questionId: qIdStr,
+                                                questionNumber: q.questionNumber || idx + 1,
+                                                correctedText: ocrDraftText,
+                                                reEvaluate: true,
+                                              });
+                                              addToast('Saved verified OCR text and triggered re-evaluation.', 'success');
+                                              setEditingOcrIdx(null);
+                                              await loadData();
+                                            } catch (err: any) {
+                                              addToast(getErrorMessage(err, 'Failed to save OCR correction.'), 'error');
+                                            } finally {
+                                              setSavingOcr(false);
+                                            }
+                                          }}
+                                        >
+                                          Save Verified OCR
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="w-full px-4 py-3 border border-outline-variant/30 rounded-xl bg-surface-container-lowest text-xs text-on-surface-variant font-semibold leading-relaxed min-h-[60px]">
+                                      {(() => {
+                                        if (rawTxt) {
+                                          if (wordsMeta.length > 0) {
+                                            let metaIdx = 0;
+                                            const tokens = rawTxt.split(/(\s+)/);
+                                            return (
+                                              <span>
+                                                "
+                                                {tokens.map((tok: string, tIdx: number) => {
+                                                  if (/^\s+$/.test(tok)) return <span key={tIdx}>{tok}</span>;
+                                                  const wm = wordsMeta[metaIdx++];
+                                                  const rawConf = typeof wm?.confidence === 'number'
+                                                    ? (wm.confidence > 1 ? wm.confidence / 100 : wm.confidence)
+                                                    : 0.92;
+                                                  if (wm?.uncertain || rawConf < 0.80) {
+                                                    return (
+                                                      <span
+                                                        key={tIdx}
+                                                        title={`Uncertain word (${Math.round(rawConf * 100)}% confidence)`}
+                                                        className="bg-amber-200/80 text-amber-950 px-1 py-0.5 rounded border-b border-amber-500 mx-0.5"
+                                                      >
+                                                        {tok}
+                                                      </span>
+                                                    );
+                                                  }
+                                                  return <span key={tIdx}>{tok}</span>;
+                                                })}
+                                                "
+                                              </span>
+                                            );
+                                          }
+                                          return `"${rawTxt}"`;
+                                        }
+                                        const hwrStatus = String(sheetAns?.hwrStatus || '').toUpperCase();
+                                        const status = String(sheet?.processing_status || sheet?.processingStatus || sheet?.ocrStatus || '').toUpperCase();
+                                        const isProcessing = ['QUEUED', 'PROCESSING', 'PREPROCESSING', 'OCR_PROCESSING', 'SEGMENTING', 'HWR PROCESSING', 'UPLOADED'].includes(status) || hwrStatus === 'PENDING' || hwrStatus === 'PROCESSING';
+                                        if (isProcessing) {
+                                          return <span className="text-primary not-italic font-sans animate-pulse">Transcription pending...</span>;
+                                        }
+                                        if (hwrStatus === 'FAILED') {
+                                          return <span className="text-error not-italic font-sans">Transcription failed.</span>;
+                                        }
+                                        const hasStrokes = Boolean(
+                                          sheetAns?.strokes?.length > 0 ||
+                                          (sheetAns?.handwrittenData && typeof sheetAns.handwrittenData === 'string' && sheetAns.handwrittenData.includes('points'))
+                                        );
+                                        const isDigital = sheet?.submissionType === 'DIGITAL' || sheet?.submission_type === 'DIGITAL';
+                                        if (hasStrokes) {
+                                          return <span className="italic text-outline">No transcription available</span>;
+                                        }
+                                        if (isDigital) {
+                                          return <span className="italic text-outline">No response submitted for this question.</span>;
+                                        }
+                                        return <span className="italic text-outline">No OCR text available for this answer.</span>;
+                                      })()}
+                                    </div>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </div>
                         </div>
 
@@ -488,7 +631,7 @@ export const FacultyManualEvaluation: React.FC = () => {
                             <div>
                               <span className="text-outline font-bold">AI Confidence:</span>
                               <span className="ml-2 font-black text-secondary">
-                                {Math.round(((q.aiEvaluation?.confidence !== undefined ? q.aiEvaluation.confidence : q.confidence) || 0.85) * 100)}%
+                                {formatConfidenceLabel(q.aiEvaluation?.confidence !== undefined ? q.aiEvaluation.confidence : q.confidence)}
                               </span>
                             </div>
                           </div>
@@ -547,6 +690,32 @@ export const FacultyManualEvaluation: React.FC = () => {
         </div>
 
       </div>
+
+      {showReEvalConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+          <div className="bg-white dark:bg-surface-container max-w-sm w-full rounded-2xl shadow-xl border border-outline-variant/30 p-6 text-center text-xs">
+            <span className="material-symbols-outlined text-4xl text-amber-500 mb-2">autorenew</span>
+            <h3 className="font-bold text-base text-on-surface mb-2">Trigger AI Re-Evaluation?</h3>
+            <p className="text-outline leading-relaxed mb-6">
+              This will re-run AI grading against the exam rubric and reset unsaved manual overrides for this submission.
+            </p>
+            <div className="flex justify-center gap-3">
+              <button
+                onClick={() => setShowReEvalConfirm(false)}
+                className="px-4 py-2 bg-outline-variant/20 hover:bg-outline-variant/35 rounded-xl font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={executeReEvaluate}
+                className="px-4 py-2 bg-primary text-on-primary rounded-xl font-bold cursor-pointer hover:opacity-90"
+              >
+                Confirm Re-Evaluate
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -3,6 +3,7 @@ import { useParams, Link } from 'react-router-dom';
 import { useNotifications } from '../../context/NotificationContext';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import { resultsService } from '../../services/results.service';
+import { getErrorMessage } from '../../utils/fileDownload';
 
 interface QuestionResultDetail {
   questionId: string;
@@ -64,6 +65,7 @@ export const IndividualResult: React.FC = () => {
   const [publishing, setPublishing] = useState(false);
   const [publicationComment, setPublicationComment] = useState('');
   const [showPublishModal, setShowPublishModal] = useState(false);
+  const [showUnpublishModal, setShowUnpublishModal] = useState(false);
 
   const handlePublish = async () => {
     if (!evaluationId || !result) return;
@@ -76,7 +78,7 @@ export const IndividualResult: React.FC = () => {
       setShowPublishModal(false);
       setPublicationComment('');
     } catch (err: any) {
-      addToast(err.response?.data?.message || 'Failed to publish result.', 'error');
+      addToast(getErrorMessage(err, 'Failed to publish result.'), 'error');
     } finally {
       setPublishing(false);
     }
@@ -84,15 +86,15 @@ export const IndividualResult: React.FC = () => {
 
   const handleUnpublish = async () => {
     if (!evaluationId || !result) return;
-    if (!window.confirm('Are you sure you want to unpublish this result? This will immediately hide it from student view.')) return;
     setPublishing(true);
     try {
       await resultsService.unpublishResult(result.answerSheetId, 'Unpublished by faculty.');
       addToast('Result unpublished successfully!', 'success');
       const data = await resultsService.getIndividualResult(evaluationId);
       setResult(data);
+      setShowUnpublishModal(false);
     } catch (err: any) {
-      addToast(err.response?.data?.message || 'Failed to unpublish result.', 'error');
+      addToast(getErrorMessage(err, 'Failed to unpublish result.'), 'error');
     } finally {
       setPublishing(false);
     }
@@ -107,7 +109,7 @@ export const IndividualResult: React.FC = () => {
         setResult(data);
       } catch (err: any) {
         console.error('Error fetching individual result:', err);
-        addToast(err.response?.data?.message || 'Failed to retrieve candidate result profile.', 'error');
+        addToast(getErrorMessage(err, 'Failed to retrieve candidate result profile.'), 'error');
       } finally {
         setLoading(false);
       }
@@ -115,9 +117,14 @@ export const IndividualResult: React.FC = () => {
     fetchDetail();
   }, [evaluationId]);
 
-  const handlePrintReport = () => {
+  const handlePrintReport = async () => {
     if (!evaluationId) return;
-    resultsService.downloadIndividualReport(evaluationId);
+    try {
+      await resultsService.downloadIndividualReport(evaluationId);
+      addToast('Candidate report downloaded.', 'success');
+    } catch (err: any) {
+      addToast(getErrorMessage(err, 'Failed to download candidate report.'), 'error');
+    }
   };
 
   if (loading) return <LoadingSpinner size="lg" className="py-20" />;
@@ -187,7 +194,7 @@ export const IndividualResult: React.FC = () => {
             <div className="flex gap-2">
               {result.publicationStatus === 'RESULT_PUBLISHED' ? (
                 <button
-                  onClick={handleUnpublish}
+                  onClick={() => setShowUnpublishModal(true)}
                   disabled={publishing}
                   className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 active:scale-95 disabled:opacity-50"
                 >
@@ -496,6 +503,33 @@ export const IndividualResult: React.FC = () => {
                 className="px-4 py-2 bg-primary hover:bg-primary/95 text-on-primary text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1"
               >
                 Confirm Release
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showUnpublishModal && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 animate-fade-in">
+          <div className="bg-white dark:bg-surface-container p-6 rounded-2xl max-w-md w-full mx-4 space-y-4 border border-outline-variant/10 shadow-lg text-left">
+            <h3 className="font-bold text-sm text-on-surface">Unpublish Candidate Result</h3>
+            <p className="text-xs text-outline leading-relaxed">
+              Unpublishing this result will immediately hide finalized marks and feedback from the student dashboard until published again.
+            </p>
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                onClick={() => setShowUnpublishModal(false)}
+                disabled={publishing}
+                className="px-4 py-2 border border-outline-variant/35 hover:bg-surface-container-low text-xs font-bold rounded-xl transition-all"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleUnpublish}
+                disabled={publishing}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl transition-all"
+              >
+                {publishing ? 'Unpublishing...' : 'Confirm Unpublish'}
               </button>
             </div>
           </div>

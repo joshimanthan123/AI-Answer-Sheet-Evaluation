@@ -32,9 +32,25 @@ const getAuthHeaders = () => {
 
 const normalizeUrl = (url: any): string => {
   if (typeof url !== 'string') return '';
-  let clean = url.replace(/\\/g, '/');
-  if (clean.startsWith('./')) clean = clean.substring(2);
+  let clean = url.replace(/\\/g, '/').trim();
+  if (!clean) return '';
+  // Convert legacy absolute filesystem paths like /app/applet/uploads/foo.jpg or C:/.../uploads/foo.jpg to /uploads/foo.jpg
+  const uploadsIdx = clean.toLowerCase().lastIndexOf('/uploads/');
+  if (uploadsIdx !== -1 && !clean.startsWith('http://') && !clean.startsWith('https://')) {
+    clean = clean.slice(uploadsIdx);
+  } else if (clean.startsWith('./')) {
+    clean = clean.substring(2);
+  }
   return clean;
+};
+
+const isRenderableMediaBlob = (value: unknown): value is Blob => {
+  if (!(value instanceof Blob) || value.size <= 0) return false;
+  const mime = (value.type || '').toLowerCase();
+  if (mime.includes('application/json') || mime.includes('text/html') || mime.includes('text/plain')) {
+    return false;
+  }
+  return mime === '' || mime.startsWith('image/') || mime === 'application/pdf' || mime === 'application/octet-stream';
 };
 
 const normalizeSheetData = (sheet: any) => {
@@ -75,13 +91,23 @@ const normalizeSheetData = (sheet: any) => {
           }
         } catch (e) {}
       }
-      const textVal = extractText(ans);
+      const textVal = (ans.verified_text || ans.verifiedText || extractText(ans)).trim();
+      const origOcr = (ans.original_ocr_text || ans.originalOcrText || extractText(ans)).trim();
+      const suggOcr = (ans.suggested_corrected_text || ans.suggestedCorrectedText || textVal).trim();
       return {
         ...ans,
         question_number: String(ans.question_number || ans.questionNumber || ans.normalized_question_number || idx + 1),
         text: textVal,
         answer_text: textVal,
         recognizedText: textVal,
+        original_ocr_text: origOcr,
+        suggested_corrected_text: suggOcr,
+        verified_text: ans.verified_text || ans.verifiedText || '',
+        word_confidence: ans.word_confidence || ans.wordConfidence || [],
+        bounding_boxes: ans.bounding_boxes || ans.boundingBoxes || [],
+        source_image_reference: ans.source_image_reference || ans.sourceImageReference || '',
+        generated_ocr_image_reference: ans.generated_ocr_image_reference || ans.generatedOcrImageReference || '',
+        review_status: ans.review_status || ans.ocrReviewStatus || 'PENDING_REVIEW',
         hwrStatus: ans.hwrStatus || (textVal ? 'Completed' : (strokes.length > 0 ? 'Pending' : 'Completed')),
         provider: ans.provider || 'textract',
         strokes
@@ -107,7 +133,10 @@ const normalizeSheetData = (sheet: any) => {
       }
 
       const qObj = typeof ans.questionId === 'object' ? ans.questionId : null;
-      const textVal = extractText(ans);
+      const baseTxt = extractText(ans);
+      const textVal = (ans.verifiedText || ans.verified_text || baseTxt).trim();
+      const origOcr = (ans.originalOcrText || ans.original_ocr_text || baseTxt).trim();
+      const suggOcr = (ans.suggestedCorrectedText || ans.suggested_corrected_text || textVal).trim();
 
       return {
         question_id: qObj?._id || ans.questionId,
@@ -117,6 +146,14 @@ const normalizeSheetData = (sheet: any) => {
         text: textVal,
         answer_text: textVal,
         recognizedText: textVal,
+        original_ocr_text: origOcr,
+        suggested_corrected_text: suggOcr,
+        verified_text: ans.verifiedText || ans.verified_text || '',
+        word_confidence: ans.wordConfidence || ans.word_confidence || [],
+        bounding_boxes: ans.boundingBoxes || ans.bounding_boxes || [],
+        source_image_reference: ans.sourceImageReference || ans.source_image_reference || '',
+        generated_ocr_image_reference: ans.generatedOcrImageReference || ans.generated_ocr_image_reference || '',
+        review_status: ans.ocrReviewStatus || ans.review_status || 'PENDING_REVIEW',
         hwrStatus: ans.hwrStatus || (textVal ? 'Completed' : (strokes.length > 0 ? 'Pending' : 'Completed')),
         provider: ans.provider || 'textract',
         handwrittenData: ans.handwrittenData,
@@ -208,17 +245,35 @@ const normalizeSheetData = (sheet: any) => {
   if (pages && Array.isArray(pages) && pages.length > 0) {
     pages = pages.map((p: any) => ({
       page_number: p.pageNumber || p.page_number,
-      original_file_reference: normalizeUrl(p.originalFileReference || p.original_file_reference),
-      processed_file_reference: normalizeUrl(p.processedFileReference || p.processed_file_reference),
+      original_file_reference: normalizeUrl(p.originalFileReference || p.original_file_reference || p.sourceImageReference || p.source_image_reference),
+      processed_file_reference: normalizeUrl(p.processedFileReference || p.processed_file_reference || p.generatedOcrImageReference || p.generated_ocr_image_reference),
       width: p.width,
       height: p.height,
-      processing_status: p.processingStatus || p.processing_status
+      processing_status: p.processingStatus || p.processing_status,
+      extracted_text: p.verifiedText || p.verified_text || p.extractedText || p.extracted_text || '',
+      original_ocr_text: p.originalOcrText || p.original_ocr_text || p.extractedText || p.extracted_text || '',
+      suggested_corrected_text: p.suggestedCorrectedText || p.suggested_corrected_text || '',
+      verified_text: p.verifiedText || p.verified_text || '',
+      word_confidence: p.wordConfidence || p.word_confidence || [],
+      bounding_boxes: p.boundingBoxes || p.bounding_boxes || [],
+      confidence: p.confidence ?? p.average_confidence ?? 0.9,
+      provider: p.provider || 'textract',
+      text_layer_type: p.textLayerType || p.text_layer_type || 'SCANNED_HANDWRITTEN',
+      review_status: p.ocrReviewStatus || p.review_status || 'PENDING_REVIEW',
     }));
   } else {
     pages = [];
   }
 
-  const uploadedUrl = normalizeUrl(sheet.uploadedFileUrl || sheet.fileUrl || sheet.uploadedFileRef || sheet.original_file_reference);
+  const uploadedUrl = normalizeUrl(
+    sheet.uploadedFileUrl ||
+    sheet.fileUrl ||
+    sheet.uploadedFileRef ||
+    sheet.documentReference ||
+    sheet.originalImageReference ||
+    sheet.original_file_reference
+  );
+  const rawProcStatus = sheet.processingStatus || sheet.processing_status || sheet.ocrStatus || sheet.uploadStatus || 'completed';
   if (pages.length === 0 && uploadedUrl) {
     pages = [
       {
@@ -227,7 +282,7 @@ const normalizeSheetData = (sheet: any) => {
         processed_file_reference: uploadedUrl,
         width: 800,
         height: 1000,
-        processing_status: 'PROCESSED'
+        processing_status: String(rawProcStatus).toUpperCase(),
       }
     ];
   }
@@ -251,6 +306,7 @@ const normalizeSheetData = (sheet: any) => {
             : undefined));
 
   const grade = sheet.grade || sheet.evaluation?.grade || (sheet.evaluationSummary?.percentage !== undefined ? (sheet.evaluationSummary.percentage >= 40 ? 'Pass' : 'Fail') : undefined);
+  const resolvedError = sheet.errorMessage || sheet.error_message || sheet.error_details || null;
 
   return {
     ...sheet,
@@ -258,12 +314,16 @@ const normalizeSheetData = (sheet: any) => {
     fastapiSheetId,
     exam_id: sheet.exam?._id || sheet.exam || sheet.examId,
     original_filename: sheet.uploadedFileName || sheet.original_filename || 'digital_canvas_submission',
+    uploadedFileUrl: uploadedUrl || sheet.uploadedFileUrl,
     uploaded_at: sheet.submittedAt || sheet.createdAt || sheet.uploaded_at,
-    processing_status: sheet.processingStatus || sheet.uploadStatus || sheet.processing_status || 'completed',
+    processing_status: rawProcStatus,
+    current_step: sheet.current_step || sheet.evaluationCurrentStep || null,
+    errorMessage: resolvedError,
+    error_message: resolvedError,
     submissionType: sheet.submissionType || (pages.length > 0 ? 'UPLOAD' : 'DIGITAL'),
     page_count: pages.length,
     pages,
-    digital_answers,
+    digital_answers: digital_answers || [],
     obtainedMarks,
     totalMarks,
     grade
@@ -273,28 +333,63 @@ const normalizeSheetData = (sheet: any) => {
 export const answerSheetService = {
   uploadAnswerSheet: async (
     file: File,
-    examId: string,
+    examId?: string,
     onProgress?: (percent: number) => void
   ) => {
+    const headers = getAuthHeaders();
+    const token = localStorage.getItem('gradeai_token');
+
+    // Primary: Upload to Express backend (/student/answer-sheet/upload) so MongoDB AnswerSheet record
+    // is created and processed through the unified OCR + AI Evaluation pipeline.
+    try {
+      const expressFormData = new FormData();
+      expressFormData.append('answerSheetFile', file);
+      if (examId) {
+        expressFormData.append('examId', examId);
+      }
+
+      const expressRes: any = await apiClient.post('/student/answer-sheet/upload', expressFormData, {
+        headers: {
+          ...headers,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          'Content-Type': 'multipart/form-data',
+        },
+        timeout: 120000,
+        onUploadProgress: (progressEvent) => {
+          if (onProgress && progressEvent.total) {
+            const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
+            onProgress(percentCompleted);
+          }
+        },
+      });
+      const sheetObj = expressRes?.data || expressRes;
+      if (sheetObj && (sheetObj._id || sheetObj.id)) {
+        return {
+          success: true,
+          data: normalizeSheetData(sheetObj),
+        };
+      }
+    } catch (expressErr) {
+      console.warn('[uploadAnswerSheet] Express /student/answer-sheet/upload failed, falling back to /v1/student/answer-sheets:', expressErr);
+    }
+
+    // Fallback: Direct FastAPI microservice endpoint
     const formData = new FormData();
     formData.append('file', file);
-    formData.append('exam_id', examId);
-    
-    const headers = getAuthHeaders();
-    
-    // We send request to FastAPI microservice backend
-    const response = await apiClient.post('/v1/student/answer-sheets', formData, {
+    formData.append('exam_id', examId || '');
+
+    const response: any = await apiClient.post('/v1/student/answer-sheets', formData, {
       headers: {
         ...headers,
         'Content-Type': 'multipart/form-data',
       },
-      timeout: 120000, // 2 minutes timeout for upload and OCR processing
+      timeout: 120000,
       onUploadProgress: (progressEvent) => {
         if (onProgress && progressEvent.total) {
           const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
           onProgress(percentCompleted);
         }
-      }
+      },
     });
     return response;
   },
@@ -306,14 +401,17 @@ export const answerSheetService = {
 
     try {
       const res: any = await apiClient.get('/v1/student/answer-sheets', { headers });
-      fastapiSheets = res.data?.data || res.data || (Array.isArray(res) ? res : []);
+      const rawFast = res?.data?.data || res?.data || (Array.isArray(res) ? res : []);
+      if (Array.isArray(rawFast)) {
+        fastapiSheets = rawFast;
+      }
     } catch (e) {
       console.warn('FastAPI listStudentSheets call bypassed/failed:', e);
     }
 
     try {
       const resExpress: any = await apiClient.get('/answer-sheets', { headers });
-      const expData = resExpress.data?.data || resExpress.data || (Array.isArray(resExpress) ? resExpress : []);
+      const expData = resExpress?.data?.data || resExpress?.data || (Array.isArray(resExpress) ? resExpress : []);
       if (Array.isArray(expData)) {
         expressSheets = expData;
       }
@@ -325,17 +423,19 @@ export const answerSheetService = {
 
     expressSheets.forEach((s: any) => {
       const norm = normalizeSheetData(s);
-      if (norm.id) combinedMap.set(String(norm.id), norm);
+      if (norm && norm.id) combinedMap.set(String(norm.id), norm);
     });
 
     fastapiSheets.forEach((s: any) => {
       const norm = normalizeSheetData(s);
-      if (norm.id) combinedMap.set(String(norm.id), norm);
+      if (norm && norm.id && !combinedMap.has(String(norm.id))) {
+        combinedMap.set(String(norm.id), norm);
+      }
     });
 
     return {
       success: true,
-      data: Array.from(combinedMap.values())
+      data: Array.from(combinedMap.values()),
     };
   },
 
@@ -564,39 +664,88 @@ export const answerSheetService = {
   },
 
   getPageImageObjectURL: async (id: string, pageNumber: number, isFaculty = false, type: 'original' | 'processed' = 'original'): Promise<string> => {
+    const buildSvgFallback = (titleText: string, subtitleText: string, bodyLines: string[] = []): string => {
+      const esc = (s: string) =>
+        String(s || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      const linesSvg = bodyLines
+        .slice(0, 14)
+        .map(
+          (ln, i) =>
+            `<text x="72" y="${260 + i * 42}" font-family="monospace" font-size="16" fill="#1e293b">${esc(
+              ln.slice(0, 72)
+            )}</text>`
+        )
+        .join('');
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000"><rect width="800" height="1000" fill="#f8fafc"/><rect x="40" y="40" width="720" height="920" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/><text x="72" y="110" font-family="sans-serif" font-weight="bold" font-size="22" fill="#1e40af">${esc(
+        titleText
+      )}</text><text x="72" y="145" font-family="sans-serif" font-size="14" fill="#64748b">${esc(
+        subtitleText
+      )}</text><line x1="72" y1="175" x2="728" y2="175" stroke="#e2e8f0" stroke-width="1.5"/>${linesSvg}</svg>`;
+      return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+    };
+
     if (!isRealSheetId(id)) {
-      return 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000"><rect width="800" height="1000" fill="%23f0f4f9"/><text x="400" y="500" font-family="sans-serif" font-weight="bold" font-size="22" fill="%231a73e8" text-anchor="middle">Local Attempt Fallback Page Scan</text><text x="400" y="540" font-family="sans-serif" font-size="14" fill="%2370757a" text-anchor="middle">Bypassed remote endpoint checking for ID: ' + id + '</text></svg>';
+      return buildSvgFallback('Local Attempt Fallback Page Scan', `Sheet ID: ${id} · Page ${pageNumber}`);
     }
+
     const headers = getAuthHeaders();
     const prefix = isFaculty ? 'faculty' : 'student';
     const isUuid = UUID_REGEX.test(id);
 
-    // Only attempt FastAPI page endpoint directly if ID is a valid UUID
+    // 1. If UUID, attempt FastAPI page endpoint first
     if (isUuid) {
       try {
         const response = await apiClient.get(`/v1/${prefix}/answer-sheets/${id}/pages/${pageNumber}?type=${type}`, {
           headers,
           responseType: 'blob',
         });
-        return URL.createObjectURL(response as unknown as Blob);
-      } catch (err) {
-        console.warn(`[getPageImageObjectURL] FastAPI page endpoint failed for UUID ${id}, attempting static file fallback.`);
+        if (isRenderableMediaBlob(response)) {
+          return URL.createObjectURL(response);
+        }
+      } catch {
+        // Fall through to Express page endpoint
       }
     }
 
-    // Static uploaded file fallback logic for both MongoDB ObjectIds and failed FastAPI UUIDs
+    // 2. Attempt Express page endpoint (/v1/answer-sheets/:id/pages/:pageNumber)
+    try {
+      const expressPageBlob = await apiClient.get(`/v1/answer-sheets/${id}/pages/${pageNumber}?type=${type}`, {
+        headers,
+        responseType: 'blob',
+      });
+      if (isRenderableMediaBlob(expressPageBlob)) {
+        return URL.createObjectURL(expressPageBlob);
+      }
+    } catch {
+      // Fall through to static uploaded file fallback
+    }
+
+    // 3. Static uploaded file fallback from sheet metadata
+    let sheetData: any = null;
     try {
       const detailRes: any = isFaculty
         ? await answerSheetService.getFacultySheetDetail(id)
         : await answerSheetService.getStudentSheetDetail(id);
-      const sheetData = detailRes?.data || detailRes;
-      
-      let refUrl = sheetData?.pages?.[pageNumber - 1]?.original_file_reference ||
-                   sheetData?.uploadedFileUrl || 
-                   sheetData?.uploadedFileRef ||
-                   sheetData?.original_file_reference;
-      
-      if (refUrl) {
+      sheetData = detailRes?.data || detailRes;
+
+      const pageObj = sheetData?.pages?.[pageNumber - 1] || sheetData?.pages?.[0];
+      const refUrl =
+        (type === 'processed'
+          ? pageObj?.processed_file_reference || pageObj?.processedFileReference
+          : pageObj?.original_file_reference || pageObj?.originalFileReference) ||
+        pageObj?.original_file_reference ||
+        pageObj?.originalFileReference ||
+        sheetData?.uploadedFileUrl ||
+        sheetData?.documentReference ||
+        sheetData?.originalImageReference ||
+        sheetData?.uploadedFileRef ||
+        sheetData?.original_file_reference;
+
+      if (refUrl && refUrl !== 'source') {
         const cleanRef = normalizeUrl(refUrl);
         if (cleanRef.startsWith('http://') || cleanRef.startsWith('https://') || cleanRef.startsWith('data:')) {
           return cleanRef;
@@ -604,18 +753,91 @@ export const answerSheetService = {
 
         const relativePath = cleanRef.replace(/^[/\\]+/, '');
         const requestPath = relativePath.startsWith('uploads/') ? `/${relativePath}` : `/uploads/${relativePath}`;
-        
+
         const staticBlobRes = await apiClient.get(requestPath, {
           headers,
-          responseType: 'blob'
+          responseType: 'blob',
         });
-        return URL.createObjectURL(staticBlobRes as unknown as Blob);
+        if (isRenderableMediaBlob(staticBlobRes)) {
+          return URL.createObjectURL(staticBlobRes);
+        }
       }
-    } catch (fallbackErr) {
-      console.error('[getPageImageObjectURL] Static fallback failed for ID ' + id + ':', fallbackErr);
+    } catch {
+      // Fall through to check whether a digitized preview applies or throw
     }
-    
-    throw new Error(`Unable to load scanned page ${pageNumber} for sheet ${id}.`);
+
+    // Only synthesize a text-preview SVG for digital submissions that actually have digitized text (never for failed uploads)
+    const pageText =
+      sheetData?.pages?.[pageNumber - 1]?.extracted_text ||
+      sheetData?.pages?.[pageNumber - 1]?.rawText ||
+      sheetData?.extractedText ||
+      sheetData?.digitizedText ||
+      (Array.isArray(sheetData?.digital_answers)
+        ? sheetData.digital_answers
+            .map((a: any) => `Q${a.question_number || 1}: ${a.text || a.recognizedText || ''}`)
+            .filter((ln: string) => ln.replace(/^Q\d+:\s*/, '').trim().length > 0)
+            .join('\n')
+        : '');
+
+    const textLines = String(pageText || '')
+      .split(/\r?\n/)
+      .filter((l: string) => l.trim().length > 0);
+
+    if (textLines.length > 0 && sheetData?.submissionType === 'DIGITAL') {
+      return buildSvgFallback(
+        `${sheetData?.original_filename || sheetData?.uploadedFileName || 'Answer Sheet'} — Page ${pageNumber}`,
+        `Digitized Document Preview (Sheet ID: ${id})`,
+        textLines
+      );
+    }
+
+    throw new Error(`Scanned source image for page ${pageNumber} could not be loaded.`);
+  },
+
+  getPageMedia: async (
+    id: string,
+    pageNumber: number,
+    isFaculty: boolean = false,
+    type: 'original' | 'processed' = 'original'
+  ): Promise<{ url: string; mimeType: string }> => {
+    const headers = getAuthHeaders();
+    const prefix = isFaculty ? 'faculty' : 'student';
+    const isUuid = UUID_REGEX.test(id);
+
+    if (isUuid) {
+      try {
+        const response: any = await apiClient.get(`/v1/${prefix}/answer-sheets/${id}/pages/${pageNumber}?type=${type}`, {
+          headers,
+          responseType: 'blob',
+        });
+        if (isRenderableMediaBlob(response)) {
+          return { url: URL.createObjectURL(response), mimeType: response.type || 'image/png' };
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    try {
+      const expressPageBlob: any = await apiClient.get(`/v1/answer-sheets/${id}/pages/${pageNumber}?type=${type}`, {
+        headers,
+        responseType: 'blob',
+      });
+      if (isRenderableMediaBlob(expressPageBlob)) {
+        return { url: URL.createObjectURL(expressPageBlob), mimeType: expressPageBlob.type || 'image/png' };
+      }
+    } catch {
+      // Fall through
+    }
+
+    const fallbackUrl = await answerSheetService.getPageImageObjectURL(id, pageNumber, isFaculty, type);
+    const inferredMime =
+      fallbackUrl.startsWith('data:image/') || fallbackUrl.startsWith('data:image/svg')
+        ? 'image/png'
+        : fallbackUrl.toLowerCase().includes('.pdf')
+          ? 'application/pdf'
+          : 'image/png';
+    return { url: fallbackUrl, mimeType: inferredMime };
   },
 
   reviewAnswer: async (answerId: string, reviewData: { action: 'approve' | 'modify' | 're_evaluate'; finalMarks?: number; comment?: string; questionId?: string }) => {
@@ -725,6 +947,26 @@ export const answerSheetService = {
     const headers = getAuthHeaders();
     const token = localStorage.getItem('gradeai_token');
     return apiClient.post(`/v1/evaluations/${evaluationOrSheetId}/finalize-student`, {}, {
+      headers: {
+        ...headers,
+        'Authorization': token ? `Bearer ${token}` : '',
+      }
+    });
+  },
+
+  saveOcrCorrection: async (
+    sheetId: string,
+    payload: {
+      questionId?: string;
+      questionNumber?: string | number;
+      pageNumber?: number;
+      correctedText: string;
+      reEvaluate?: boolean;
+    }
+  ) => {
+    const headers = getAuthHeaders();
+    const token = localStorage.getItem('gradeai_token');
+    return apiClient.patch(`/v1/answer-sheets/${sheetId}/ocr-correction`, payload, {
       headers: {
         ...headers,
         'Authorization': token ? `Bearer ${token}` : '',

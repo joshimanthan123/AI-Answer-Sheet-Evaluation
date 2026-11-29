@@ -1,14 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useNotifications } from '../../context/NotificationContext';
 import { examService, Exam } from '../../services/exam.service';
 import { subjectService } from '../../services/subject.service';
 import { Subject } from '../../types';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
+import { getErrorMessage } from '../../utils/fileDownload';
 
 export const Exams: React.FC = () => {
   const { addToast } = useNotifications();
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const subjectIdParam = searchParams.get('subjectId');
 
@@ -16,10 +16,13 @@ export const Exams: React.FC = () => {
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [loading, setLoading] = useState(true);
   
-  // Filters State
+  // Filters & Sort State
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedSubId, setSelectedSubId] = useState(subjectIdParam || '');
   const [selectedStatus, setSelectedStatus] = useState('');
+  const [sortBy, setSortBy] = useState<'date_desc' | 'date_asc' | 'title_asc' | 'marks_desc'>('date_desc');
+  const [deleteTarget, setDeleteTarget] = useState<Exam | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadData = async () => {
     try {
@@ -32,7 +35,7 @@ export const Exams: React.FC = () => {
       setSubjects(subjectsList);
     } catch (err: any) {
       console.error('Failed to load exams list:', err);
-      addToast('Failed to retrieve exams list from backend.', 'error');
+      addToast(getErrorMessage(err, 'Failed to retrieve exams list from backend.'), 'error');
     } finally {
       setLoading(false);
     }
@@ -42,33 +45,41 @@ export const Exams: React.FC = () => {
     loadData();
   }, []);
 
-  const handleDelete = async (id: string) => {
-    if (!window.confirm('Are you sure you want to delete this exam? This will remove all associated questions.')) {
-      return;
-    }
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
     try {
-      await examService.deleteExam(id);
+      setDeleting(true);
+      await examService.deleteExam(deleteTarget.id);
       addToast('Exam deleted successfully.', 'success');
+      setDeleteTarget(null);
       loadData();
     } catch (err: any) {
       console.error(err);
-      addToast('Failed to delete exam.', 'error');
+      addToast(getErrorMessage(err, 'Failed to delete exam.'), 'error');
+      setDeleteTarget(null);
+    } finally {
+      setDeleting(false);
     }
   };
 
-  // Filter logic
-  const filteredExams = exams.filter(ex => {
-    const titleMatch = ex.title.toLowerCase().includes(searchTerm.toLowerCase()) || 
-                       (ex.examCode && ex.examCode.toLowerCase().includes(searchTerm.toLowerCase()));
-    
-    // Check both object and ID format of subject reference
-    const examSubjectId = typeof ex.subject === 'object' ? ex.subject._id || ex.subject.id : ex.subject;
-    const subjectMatch = !selectedSubId || examSubjectId === selectedSubId;
-    
-    const statusMatch = !selectedStatus || ex.examStatus === selectedStatus;
+  // Filter & Sort logic
+  const filteredExams = exams
+    .filter(ex => {
+      const titleMatch = ex.title.toLowerCase().includes(searchTerm.toLowerCase()) || 
+                         (ex.examCode && ex.examCode.toLowerCase().includes(searchTerm.toLowerCase()));
+      
+      const examSubjectId = typeof ex.subject === 'object' ? ex.subject._id || ex.subject.id : ex.subject;
+      const subjectMatch = !selectedSubId || examSubjectId === selectedSubId;
+      const statusMatch = !selectedStatus || ex.examStatus === selectedStatus;
 
-    return titleMatch && subjectMatch && statusMatch;
-  });
+      return titleMatch && subjectMatch && statusMatch;
+    })
+    .sort((a, b) => {
+      if (sortBy === 'date_asc') return new Date(a.examDate).getTime() - new Date(b.examDate).getTime();
+      if (sortBy === 'title_asc') return a.title.localeCompare(b.title);
+      if (sortBy === 'marks_desc') return (b.totalMarks || 0) - (a.totalMarks || 0);
+      return new Date(b.examDate).getTime() - new Date(a.examDate).getTime();
+    });
 
   const getStatusClass = (status: string) => {
     switch (status) {
@@ -88,7 +99,7 @@ export const Exams: React.FC = () => {
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
           <h2 className="text-2xl font-black text-on-surface font-display">Exam Management</h2>
-          <p className="text-sm text-on-surface-variant mt-1">Design exams, input custom test criteria, and track status parameters.</p>
+          <p className="text-sm text-on-surface-variant mt-1">Design exams, attach model answer keys, inspect submissions, and track grading status.</p>
         </div>
         <Link 
           to="/faculty/exams/create" 
@@ -99,11 +110,9 @@ export const Exams: React.FC = () => {
         </Link>
       </div>
 
-      {/* Filter Row */}
+      {/* Filter & Sort Row */}
       <div className="glass-card p-4 rounded-2xl border border-outline-variant/20 flex flex-col md:flex-row justify-between items-center gap-4 bg-white dark:bg-surface-container">
-        
-        {/* Search */}
-        <div className="relative w-full md:w-80">
+        <div className="relative w-full md:w-72">
           <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-outline text-lg">search</span>
           <input
             type="text"
@@ -114,7 +123,6 @@ export const Exams: React.FC = () => {
           />
         </div>
 
-        {/* Filters select list */}
         <div className="flex flex-wrap items-center gap-3 w-full md:w-auto justify-end">
           <select 
             value={selectedSubId}
@@ -138,8 +146,18 @@ export const Exams: React.FC = () => {
             <option value="Active">Active</option>
             <option value="Completed">Completed</option>
           </select>
-        </div>
 
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as any)}
+            className="px-3 py-2 border border-outline-variant/30 rounded-xl bg-surface-container text-xs text-on-surface cursor-pointer focus:outline-none"
+          >
+            <option value="date_desc">Sort: Exam Date (Newest)</option>
+            <option value="date_asc">Sort: Exam Date (Oldest)</option>
+            <option value="title_asc">Sort: Title (A-Z)</option>
+            <option value="marks_desc">Sort: Max Marks (High-Low)</option>
+          </select>
+        </div>
       </div>
 
       {/* List Container */}
@@ -210,6 +228,22 @@ export const Exams: React.FC = () => {
                       <td className="px-6 py-4 text-right">
                         <div className="flex items-center justify-end gap-1.5">
                           <Link 
+                            to={`/faculty/exams/${ex.id}/answer-key`}
+                            className="p-1.5 text-amber-600 hover:text-amber-700 transition-colors flex bg-surface-container rounded-lg border border-outline-variant/20 active:scale-90"
+                            title="Answer Key & Model Answers"
+                          >
+                            <span className="material-symbols-outlined text-sm">key</span>
+                          </Link>
+
+                          <Link 
+                            to={`/faculty/exams/${ex.id}/answer-sheets`}
+                            className="p-1.5 text-indigo-600 hover:text-indigo-700 transition-colors flex bg-surface-container rounded-lg border border-outline-variant/20 active:scale-90"
+                            title="Student Submissions & Answer Sheets"
+                          >
+                            <span className="material-symbols-outlined text-sm">description</span>
+                          </Link>
+
+                          <Link 
                             to={`/faculty/exams/${ex.id}/results`}
                             className="p-1.5 text-emerald-600 hover:text-emerald-700 transition-colors flex bg-surface-container rounded-lg border border-outline-variant/20 active:scale-90"
                             title="Results & Analytics"
@@ -234,7 +268,7 @@ export const Exams: React.FC = () => {
                           </Link>
 
                           <button 
-                            onClick={() => handleDelete(ex.id)}
+                            onClick={() => setDeleteTarget(ex)}
                             className="p-1.5 text-error hover:bg-error/10 transition-colors flex bg-surface-container rounded-lg border border-outline-variant/20 active:scale-90 cursor-pointer"
                             title="Delete exam"
                           >
@@ -247,6 +281,35 @@ export const Exams: React.FC = () => {
                 })}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-fade-in">
+          <div className="bg-white dark:bg-surface-container max-w-sm w-full rounded-2xl shadow-xl border border-outline-variant/30 p-6 text-center text-xs">
+            <span className="material-symbols-outlined text-4xl text-error mb-2">warning</span>
+            <h3 className="font-bold text-base text-on-surface mb-2">Delete Exam?</h3>
+            <p className="text-outline leading-relaxed mb-6">
+              Are you sure you want to delete <span className="font-bold text-on-surface">"{deleteTarget.title}"</span>? Exams with existing student submissions cannot be deleted.
+            </p>
+            <div className="flex justify-center gap-3">
+              <button
+                onClick={() => setDeleteTarget(null)}
+                disabled={deleting}
+                className="px-4 py-2 bg-outline-variant/20 hover:bg-outline-variant/35 rounded-xl font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={confirmDelete}
+                disabled={deleting}
+                className="px-4 py-2 bg-error text-on-error rounded-xl font-bold cursor-pointer hover:opacity-90 disabled:opacity-60"
+              >
+                {deleting ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}

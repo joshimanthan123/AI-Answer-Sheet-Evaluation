@@ -351,38 +351,31 @@ export const advancedAnalyticsService = {
     return resData.data || resData;
   },
 
-  exportCSV: (filters: Record<string, string> = {}): void => {
-    const token = localStorage.getItem('gradeai_token') || localStorage.getItem('token');
-    const baseURL = apiClient.defaults.baseURL || 'http://localhost:5000/api';
-    const query = new URLSearchParams({ ...filters, token: token || '' }).toString();
-    const url = `${baseURL}/advanced-analytics/export/csv?${query}`;
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', 'advanced-system-analytics.csv');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  exportCSV: async (filters: Record<string, string> = {}): Promise<void> => {
+    const { downloadAuthenticatedFile } = await import('../utils/fileDownload');
+    const query = new URLSearchParams(filters).toString();
+    await downloadAuthenticatedFile(
+      `/advanced-analytics/export/csv${query ? `?${query}` : ''}`,
+      'advanced-system-analytics.csv'
+    );
   },
 
-  exportPDF: (filters: Record<string, string> = {}): void => {
-    const token = localStorage.getItem('gradeai_token') || localStorage.getItem('token');
-    const baseURL = apiClient.defaults.baseURL || 'http://localhost:5000/api';
-    const query = new URLSearchParams({ ...filters, token: token || '' }).toString();
-    const url = `${baseURL}/advanced-analytics/export/pdf?${query}`;
-    window.open(url, '_blank');
+  exportPDF: async (filters: Record<string, string> = {}): Promise<void> => {
+    const { downloadAuthenticatedFile } = await import('../utils/fileDownload');
+    const query = new URLSearchParams(filters).toString();
+    await downloadAuthenticatedFile(
+      `/advanced-analytics/export/pdf${query ? `?${query}` : ''}`,
+      'advanced-system-analytics.pdf'
+    );
   },
 
-  exportExcel: (filters: Record<string, string> = {}): void => {
-    const token = localStorage.getItem('gradeai_token') || localStorage.getItem('token');
-    const baseURL = apiClient.defaults.baseURL || 'http://localhost:5000/api';
-    const query = new URLSearchParams({ ...filters, token: token || '' }).toString();
-    const url = `${baseURL}/advanced-analytics/export/excel?${query}`;
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', 'advanced-system-analytics.xls');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  exportExcel: async (filters: Record<string, string> = {}): Promise<void> => {
+    const { downloadAuthenticatedFile } = await import('../utils/fileDownload');
+    const query = new URLSearchParams(filters).toString();
+    await downloadAuthenticatedFile(
+      `/advanced-analytics/export/excel${query ? `?${query}` : ''}`,
+      'advanced-system-analytics.xls'
+    );
   },
 };
 

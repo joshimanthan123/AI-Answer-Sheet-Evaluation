@@ -10,10 +10,17 @@ export const StudentEvaluations: React.FC = () => {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    studentService.getEvaluations().then(data => {
-      setSheets(data);
-      setLoading(false);
-    });
+    studentService
+      .getEvaluations()
+      .then((data) => {
+        setSheets(Array.isArray(data) ? data : []);
+      })
+      .catch(() => {
+        setSheets([]);
+      })
+      .finally(() => {
+        setLoading(false);
+      });
   }, []);
 
   if (loading) return <LoadingSpinner size="lg" className="py-20" />;

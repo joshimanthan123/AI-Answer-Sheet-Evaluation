@@ -1,9 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import LoadingSpinner from '../../components/ui/LoadingSpinner';
-import ToastContainer from '../../components/ui/Toast';
 import { useNotifications } from '../../context/NotificationContext';
-import axios from 'axios';
+import apiClient from '../../api/axios';
+import { downloadAuthenticatedFile, getErrorMessage } from '../../utils/fileDownload';
 
 interface OverviewCards {
   totalFeedback: number;
@@ -141,91 +141,91 @@ export const AIImprovementDashboard: React.FC = () => {
   const [reviewComment, setReviewComment] = useState('');
   const [submittingReview, setSubmittingReview] = useState(false);
 
-  useEffect(() => {
-    fetchAccessibleExams();
-    fetchAnalytics();
-    fetchFeedbackHistory();
-    fetchSuggestions();
-  }, []);
-
-  const fetchAccessibleExams = async () => {
+  const fetchAccessibleExams = useCallback(async () => {
     try {
-      const token = localStorage.getItem('token');
-      const res = await axios.get('/api/analytics/exams', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.data?.data) {
-        setAccessibleExams(res.data.data);
-      }
+      const res: any = await apiClient.get('/analytics/exams');
+      const list = res?.data || (Array.isArray(res) ? res : []);
+      setAccessibleExams(Array.isArray(list) ? list : []);
     } catch (err) {
       console.error('Failed to fetch accessible exams', err);
     }
-  };
+  }, []);
 
-  const fetchAnalytics = async () => {
+  const fetchAnalytics = useCallback(async () => {
     setLoading(true);
     try {
-      const token = localStorage.getItem('token');
-      const res = await axios.get(`/api/improvements/analytics${selectedExamId ? `?examId=${selectedExamId}` : ''}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.data?.data) {
-        setOverview(res.data.data.overviewCards);
-        setCategories(res.data.data.categoryCounts || []);
-        setPatterns(res.data.data.potentialImprovements || []);
+      const query = selectedExamId ? `?examId=${encodeURIComponent(selectedExamId)}` : '';
+      const res: any = await apiClient.get(`/improvements/analytics${query}`);
+      const payload = res?.data || res;
+      if (payload) {
+        setOverview(payload.overviewCards || null);
+        setCategories(payload.categoryCounts || []);
+        setPatterns(payload.potentialImprovements || []);
       }
     } catch (err: any) {
-      toast.error(err.response?.data?.message || 'Failed to load AI improvement analytics');
+      addToast(getErrorMessage(err, 'Failed to load AI improvement analytics'), 'error');
     } finally {
       setLoading(false);
     }
-  };
+  }, [selectedExamId, addToast]);
 
-  const fetchFeedbackHistory = async (page = 1) => {
+  const fetchFeedbackHistory = useCallback(async (page = 1) => {
     try {
-      const token = localStorage.getItem('token');
       const params = new URLSearchParams();
       params.append('page', page.toString());
       params.append('limit', '10');
       if (selectedExamId) params.append('examId', selectedExamId);
       if (selectedReason) params.append('feedbackType', selectedReason);
 
-      const res = await axios.get(`/api/feedback?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.data?.data) {
-        setFeedbackList(res.data.data);
-        setFeedbackTotal(res.data.meta?.total || 0);
-        setFeedbackPage(page);
-      }
+      const res: any = await apiClient.get(`/feedback?${params.toString()}`);
+      const list = res?.data || (Array.isArray(res) ? res : []);
+      setFeedbackList(Array.isArray(list) ? list : []);
+      setFeedbackTotal(res?.meta?.total ?? list.length ?? 0);
+      setFeedbackPage(page);
     } catch (err: any) {
       console.error('Failed to load feedback history', err);
     }
-  };
+  }, [selectedExamId, selectedReason]);
 
-  const fetchSuggestions = async () => {
+  const fetchSuggestions = useCallback(async () => {
     try {
-      const token = localStorage.getItem('token');
       const params = new URLSearchParams();
       if (selectedExamId) params.append('examId', selectedExamId);
       if (suggestionsStatusFilter) params.append('status', suggestionsStatusFilter);
 
-      const res = await axios.get(`/api/improvements/suggestions?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.data?.data) {
-        setSuggestions(res.data.data);
-        setSuggestionsTotal(res.data.meta?.total || 0);
-      }
+      const res: any = await apiClient.get(`/improvements/suggestions?${params.toString()}`);
+      const list = res?.data || (Array.isArray(res) ? res : []);
+      setSuggestions(Array.isArray(list) ? list : []);
+      setSuggestionsTotal(res?.meta?.total ?? list.length ?? 0);
     } catch (err: any) {
       console.error('Failed to load suggestions', err);
     }
-  };
+  }, [selectedExamId, suggestionsStatusFilter]);
 
-  const handleExport = (format: 'csv' | 'excel' | 'pdf') => {
-    const token = localStorage.getItem('token');
-    const url = `/api/feedback/export/${format}?token=${token}`;
-    window.open(url, '_blank');
+  useEffect(() => {
+    fetchAccessibleExams();
+  }, [fetchAccessibleExams]);
+
+  useEffect(() => {
+    fetchAnalytics();
+  }, [fetchAnalytics]);
+
+  useEffect(() => {
+    fetchFeedbackHistory(1);
+  }, [fetchFeedbackHistory]);
+
+  useEffect(() => {
+    fetchSuggestions();
+  }, [fetchSuggestions]);
+
+  const handleExport = async (format: 'csv' | 'excel' | 'pdf') => {
+    try {
+      const ext = format === 'excel' ? 'xlsx' : format === 'pdf' ? 'html' : 'csv';
+      await downloadAuthenticatedFile(`/feedback/export/${format}`, `ai-feedback-report.${ext}`);
+      toast.success(`Feedback report (${format.toUpperCase()}) download started.`);
+    } catch (err: any) {
+      toast.error(getErrorMessage(err, `Failed to export feedback report (${format.toUpperCase()}).`));
+    }
   };
 
   const handleOpenCreateSuggestion = (pattern?: PotentialImprovement) => {
@@ -252,24 +252,19 @@ export const AIImprovementDashboard: React.FC = () => {
 
     setSubmittingSuggestion(true);
     try {
-      const token = localStorage.getItem('token');
-      await axios.post(
-        '/api/improvements/suggestions',
-        {
-          examId: createExamId,
-          questionNumber: createQNum,
-          type: createType,
-          suggestedModelAnswer: createSuggestedAns,
-          justification: createJustification,
-        },
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
+      await apiClient.post('/improvements/suggestions', {
+        examId: createExamId,
+        questionNumber: createQNum,
+        type: createType,
+        suggestedModelAnswer: createSuggestedAns,
+        justification: createJustification,
+      });
       toast.success('Improvement suggestion submitted successfully (Status: Pending)');
       setIsCreateModalOpen(false);
       fetchSuggestions();
       fetchAnalytics();
     } catch (err: any) {
-      toast.error(err.response?.data?.message || 'Failed to submit suggestion');
+      toast.error(getErrorMessage(err, 'Failed to submit suggestion'));
     } finally {
       setSubmittingSuggestion(false);
     }
@@ -278,15 +273,13 @@ export const AIImprovementDashboard: React.FC = () => {
   const handleViewEvidence = async (suggestion: ImprovementSuggestion) => {
     setLoadingEvidence(true);
     try {
-      const token = localStorage.getItem('token');
-      const res = await axios.get(`/api/improvements/suggestions/${suggestion._id}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.data?.data) {
-        setEvidenceModalData(res.data.data);
+      const res: any = await apiClient.get(`/improvements/suggestions/${suggestion._id}`);
+      const payload = res?.data || res;
+      if (payload) {
+        setEvidenceModalData(payload);
       }
     } catch (err: any) {
-      toast.error(err.response?.data?.message || 'Failed to load evidence');
+      toast.error(getErrorMessage(err, 'Failed to load evidence'));
     } finally {
       setLoadingEvidence(false);
     }
@@ -302,22 +295,17 @@ export const AIImprovementDashboard: React.FC = () => {
     if (!reviewModalSuggestion) return;
     setSubmittingReview(true);
     try {
-      const token = localStorage.getItem('token');
-      const res = await axios.post(
-        `/api/improvements/suggestions/${reviewModalSuggestion._id}/review`,
-        {
-          action: reviewAction,
-          reviewComment,
-        },
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
+      const res: any = await apiClient.post(`/improvements/suggestions/${reviewModalSuggestion._id}/review`, {
+        action: reviewAction,
+        reviewComment,
+      });
 
-      toast.success(res.data?.message || `Suggestion ${reviewAction}d successfully`);
+      toast.success(res?.message || `Suggestion ${reviewAction}d successfully`);
       setReviewModalSuggestion(null);
       fetchSuggestions();
       fetchAnalytics();
     } catch (err: any) {
-      toast.error(err.response?.data?.message || `Failed to ${reviewAction} suggestion`);
+      toast.error(getErrorMessage(err, `Failed to ${reviewAction} suggestion`));
     } finally {
       setSubmittingReview(false);
     }
@@ -325,7 +313,6 @@ export const AIImprovementDashboard: React.FC = () => {
 
   return (
     <div className="flex flex-col gap-6 text-left pb-12 animate-fade-in">
-      <ToastContainer />
 
       {/* Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-outline-variant/30 pb-4">
@@ -360,12 +347,7 @@ export const AIImprovementDashboard: React.FC = () => {
         </span>
         <select
           value={selectedExamId}
-          onChange={(e) => {
-            setSelectedExamId(e.target.value);
-            fetchAnalytics();
-            fetchFeedbackHistory(1);
-            fetchSuggestions();
-          }}
+          onChange={(e) => setSelectedExamId(e.target.value)}
           className="px-3 py-1.5 border border-outline-variant/60 rounded-xl bg-white dark:bg-surface-container-high text-xs text-on-surface font-bold focus:outline-none focus:border-primary min-w-[240px]"
         >
           <option value="">All Accessible Exams</option>
@@ -576,10 +558,7 @@ export const AIImprovementDashboard: React.FC = () => {
             <div className="flex items-center gap-2">
               <select
                 value={selectedReason}
-                onChange={(e) => {
-                  setSelectedReason(e.target.value);
-                  fetchFeedbackHistory(1);
-                }}
+                onChange={(e) => setSelectedReason(e.target.value)}
                 className="px-3 py-1.5 border border-outline-variant/60 rounded-xl bg-white dark:bg-surface-container-high text-xs text-on-surface font-bold focus:outline-none"
               >
                 <option value="">All Feedback Types</option>
@@ -678,10 +657,7 @@ export const AIImprovementDashboard: React.FC = () => {
             <div className="flex items-center gap-2">
               <select
                 value={suggestionsStatusFilter}
-                onChange={(e) => {
-                  setSuggestionsStatusFilter(e.target.value);
-                  fetchSuggestions();
-                }}
+                onChange={(e) => setSuggestionsStatusFilter(e.target.value)}
                 className="px-3 py-1.5 border border-outline-variant/60 rounded-xl bg-white dark:bg-surface-container text-xs text-on-surface font-bold focus:outline-none"
               >
                 <option value="">All Statuses</option>

@@ -7,18 +7,18 @@ const startServer = async () => {
     // 1. Establish database connection
     await connectDB();
 
-    // 2. Start Express Listener
-    const server = app.listen(env.PORT, () => {
+    // 2. Start Express Listener on 0.0.0.0:3000
+    const server = app.listen(env.PORT, "0.0.0.0", () => {
       logger.info(`[Server] Ecosystem up running successfully in "${env.NODE_ENV}" environment.`);
-      logger.info(`[Server] Live dashboard endpoints ready at http://localhost:${env.PORT}`);
+      logger.info(`[Server] Live dashboard endpoints ready at http://0.0.0.0:${env.PORT}`);
       // eslint-disable-next-line no-console
       console.log("\n========================================================");
       // eslint-disable-next-line no-console
-      console.log(`[Server] Running successfully on Port ${env.PORT}`);
+      console.log(`[Server] Running successfully on http://0.0.0.0:${env.PORT}`);
       // eslint-disable-next-line no-console
       console.log(`[Server] Environment: ${env.NODE_ENV}`);
       // eslint-disable-next-line no-console
-      console.log(`[Server] API Base URL: http://localhost:${env.PORT}/api/v1`);
+      console.log(`[Server] API Base URL: http://0.0.0.0:${env.PORT}/api/v1`);
       // eslint-disable-next-line no-console
       console.log("========================================================\n");
     });

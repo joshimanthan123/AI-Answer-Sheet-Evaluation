@@ -3,7 +3,10 @@ import { Link } from 'react-router-dom';
 import { Subject, Course } from '../../types';
 import subjectService from '../../services/subject.service';
 import adminService from '../../services/admin.service';
+import { examService, Exam } from '../../services/exam.service';
+import { referenceAnswerService, ReferenceAnswerItem } from '../../services/referenceAnswer.service';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
+import { getErrorMessage } from '../../utils/fileDownload';
 
 export const FacultySubjects: React.FC = () => {
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -19,6 +22,10 @@ export const FacultySubjects: React.FC = () => {
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
+  const [isDetailsOpen, setIsDetailsOpen] = useState(false);
+  const [detailsLoading, setDetailsLoading] = useState(false);
+  const [linkedExams, setLinkedExams] = useState<Exam[]>([]);
+  const [linkedReferences, setLinkedReferences] = useState<ReferenceAnswerItem[]>([]);
 
   // Form states
   const [formData, setFormData] = useState({
@@ -52,7 +59,7 @@ export const FacultySubjects: React.FC = () => {
       }
     } catch (err: any) {
       console.error(err);
-      setErrorMsg(err.response?.data?.message || 'Failed to load subjects data from server.');
+      setErrorMsg(getErrorMessage(err, 'Failed to load subjects data from server.'));
     } finally {
       setLoading(false);
     }
@@ -105,7 +112,7 @@ export const FacultySubjects: React.FC = () => {
 
       fetchData();
     } catch (err: any) {
-      setErrorMsg(err.response?.data?.message || err.message || 'Error occurred while saving subject.');
+      setErrorMsg(getErrorMessage(err, 'Error occurred while saving subject.'));
     }
   };
 
@@ -151,7 +158,25 @@ export const FacultySubjects: React.FC = () => {
       setSelectedSubject(null);
       fetchData();
     } catch (err: any) {
-      setErrorMsg(err.response?.data?.message || 'Error occurred updating subject.');
+      setErrorMsg(getErrorMessage(err, 'Error occurred updating subject.'));
+    }
+  };
+
+  const handleViewDetails = async (subject: Subject) => {
+    setSelectedSubject(subject);
+    setIsDetailsOpen(true);
+    setDetailsLoading(true);
+    setLinkedExams([]);
+    setLinkedReferences([]);
+    try {
+      const [examsRes, refsRes] = await Promise.all([
+        examService.getExams({ subject: subject.id }).catch(() => []),
+        referenceAnswerService.getReferences({ subjectId: subject.id, limit: 20 }).catch(() => ({ references: [] })),
+      ]);
+      setLinkedExams(Array.isArray(examsRes) ? examsRes : []);
+      setLinkedReferences(Array.isArray(refsRes?.references) ? refsRes.references : []);
+    } finally {
+      setDetailsLoading(false);
     }
   };
 
@@ -171,7 +196,7 @@ export const FacultySubjects: React.FC = () => {
       setSelectedSubject(null);
       fetchData();
     } catch (err: any) {
-      setErrorMsg(err.response?.data?.message || 'Warning: Failed to delete subject due to dependencies.');
+      setErrorMsg(getErrorMessage(err, 'Failed to delete subject due to linked exams, reference answers, or submissions.'));
       setIsDeleteOpen(false);
     }
   };
@@ -294,6 +319,14 @@ export const FacultySubjects: React.FC = () => {
                     </td>
                     <td className="px-6 py-4 text-right">
                       <div className="flex items-center justify-end gap-2">
+                        <button
+                          onClick={() => handleViewDetails(s)}
+                          className="w-8 h-8 rounded-lg hover:bg-outline-variant/15 flex items-center justify-center text-secondary cursor-pointer active:scale-95 transition-all"
+                          title="Inspect Subject Details & Linked Records"
+                        >
+                          <span className="material-symbols-outlined text-sm">visibility</span>
+                        </button>
+
                         <Link 
                           to={`/faculty/exams?subjectId=${s.id}`}
                           className="w-8 h-8 rounded-lg hover:bg-outline-variant/15 flex items-center justify-center text-emerald-600 cursor-pointer active:scale-95 transition-all"
@@ -526,6 +559,7 @@ export const FacultySubjects: React.FC = () => {
                     onChange={handleInputChange}
                     className="w-full px-3 py-2.5 border border-outline-variant/60 rounded-xl bg-white dark:bg-surface-container text-on-surface focus:outline-none focus:border-primary"
                   >
+                    <option value="">Default / Auto-Assign Course</option>
                     {courses.map(course => (
                       <option key={course.id} value={course.id}>{course.name}</option>
                     ))}
@@ -564,6 +598,118 @@ export const FacultySubjects: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Subject Details & Associated Records Modal */}
+      {isDetailsOpen && selectedSubject && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-fade-in">
+          <div className="bg-white dark:bg-surface-container max-w-2xl w-full rounded-2xl shadow-xl overflow-hidden border border-outline-variant/30 text-xs max-h-[85vh] flex flex-col">
+            <div className="p-5 border-b border-outline-variant/20 flex justify-between items-center bg-surface-container-low">
+              <div>
+                <h3 className="font-bold text-base text-on-surface">
+                  {selectedSubject.code} — {selectedSubject.name}
+                </h3>
+                <p className="text-[11px] text-outline mt-0.5">
+                  Semester {selectedSubject.semester} • {selectedSubject.credits} Credits • {typeof selectedSubject.course === 'object' ? selectedSubject.course?.name : (selectedSubject.course || 'Program')}
+                </p>
+              </div>
+              <button
+                onClick={() => {
+                  setIsDetailsOpen(false);
+                  setSelectedSubject(null);
+                }}
+                className="text-outline hover:text-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-6">
+              {selectedSubject.description && (
+                <p className="text-on-surface-variant bg-surface-container p-3 rounded-xl">
+                  {selectedSubject.description}
+                </p>
+              )}
+
+              {detailsLoading ? (
+                <LoadingSpinner size="md" className="py-8" />
+              ) : (
+                <>
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <h4 className="font-bold text-on-surface uppercase tracking-wider text-[11px]">
+                        Linked Exams ({linkedExams.length})
+                      </h4>
+                      <Link
+                        to={`/faculty/exams?subjectId=${selectedSubject.id}`}
+                        className="text-primary font-bold hover:underline"
+                      >
+                        Open Exams
+                      </Link>
+                    </div>
+                    {linkedExams.length === 0 ? (
+                      <p className="text-outline italic bg-surface-container/60 p-3 rounded-xl">No exams associated with this subject yet.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {linkedExams.map((ex) => (
+                          <Link
+                            key={ex.id}
+                            to={`/faculty/exams/${ex.id}`}
+                            className="flex items-center justify-between p-3 rounded-xl border border-outline-variant/20 hover:border-primary/40 transition-colors"
+                          >
+                            <div>
+                              <span className="font-bold text-on-surface block">{ex.title}</span>
+                              <span className="text-[10px] text-outline">{ex.examCode || 'No Code'} • {ex.totalMarks} Marks</span>
+                            </div>
+                            <span className="px-2 py-0.5 rounded bg-surface-container font-bold text-[10px] uppercase">{ex.examStatus}</span>
+                          </Link>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <h4 className="font-bold text-on-surface uppercase tracking-wider text-[11px]">
+                        Linked Reference Answers ({linkedReferences.length})
+                      </h4>
+                      <Link
+                        to="/faculty/reference-answers"
+                        className="text-primary font-bold hover:underline"
+                      >
+                        Manage References
+                      </Link>
+                    </div>
+                    {linkedReferences.length === 0 ? (
+                      <p className="text-outline italic bg-surface-container/60 p-3 rounded-xl">No reference answer sheets uploaded for this subject yet.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {linkedReferences.map((ref) => (
+                          <div
+                            key={ref._id}
+                            className="flex items-center justify-between p-3 rounded-xl border border-outline-variant/20"
+                          >
+                            <div>
+                              <span className="font-bold text-on-surface block">
+                                {ref.sourceFile?.filename || ref.description || 'Reference Answer Sheet'}
+                              </span>
+                              <span className="text-[10px] text-outline">
+                                {ref.referenceType} • {ref.processingStatus} • {ref.verificationStatus}
+                              </span>
+                            </div>
+                            <span className="text-[10px] font-bold text-primary">
+                              {ref.sourceFile?.pages || ref.questions?.length || 1} {ref.sourceFile?.pages ? 'page(s)' : 'item(s)'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}

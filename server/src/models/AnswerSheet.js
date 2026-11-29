@@ -14,9 +14,65 @@ const answerItemSchema = new mongoose.Schema({
     default: "",
     trim: true,
   },
+  originalOcrText: {
+    type: String,
+    default: "",
+    trim: true,
+  },
+  suggestedCorrectedText: {
+    type: String,
+    default: "",
+    trim: true,
+  },
+  verifiedText: {
+    type: String,
+    default: "",
+    trim: true,
+  },
+  wordConfidence: {
+    type: Array,
+    default: [],
+  },
+  boundingBoxes: {
+    type: Array,
+    default: [],
+  },
+  pageNumber: {
+    type: Number,
+    default: 1,
+  },
+  sourceImageReference: {
+    type: String,
+    default: "",
+    trim: true,
+  },
+  generatedOcrImageReference: {
+    type: String,
+    default: "",
+    trim: true,
+  },
+  ocrReviewStatus: {
+    type: String,
+    enum: ["AUTO_VERIFIED", "PENDING_REVIEW", "FACULTY_CORRECTED", "NEEDS_MANUAL_REVIEW"],
+    default: "PENDING_REVIEW",
+  },
+  manualCorrectionStatus: {
+    type: String,
+    enum: ["UNMODIFIED", "CORRECTED"],
+    default: "UNMODIFIED",
+  },
+  ocrCorrectedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "User",
+    default: null,
+  },
+  ocrCorrectedAt: {
+    type: Date,
+    default: null,
+  },
   hwrStatus: {
     type: String,
-    enum: ["Pending", "Processing", "Completed", "Failed"],
+    enum: ["Pending", "Processing", "Completed", "Failed", "LowConfidence"],
     default: "Pending",
   },
   submissionTime: {
@@ -25,7 +81,7 @@ const answerItemSchema = new mongoose.Schema({
   },
   confidenceLevel: {
     type: String,
-    enum: ["HIGH", "MEDIUM", "LOW"],
+    enum: ["HIGH", "MEDIUM", "LOW", "NONE"],
     default: "HIGH",
     trim: true,
   },
@@ -37,7 +93,7 @@ const answerItemSchema = new mongoose.Schema({
   },
   ocrQualityStatus: {
     type: String,
-    enum: ["HIGH", "MEDIUM", "LOW", "NEEDS_REVIEW"],
+    enum: ["HIGH", "MEDIUM", "LOW", "NEEDS_REVIEW", "FAILED", "PASSED"],
     default: "HIGH",
     trim: true,
   },
@@ -47,7 +103,7 @@ const answerItemSchema = new mongoose.Schema({
   },
   provider: {
     type: String,
-    default: "paddle",
+    default: "textract",
   },
   qualityReasons: {
     type: [String],
@@ -153,7 +209,7 @@ const answerSheetSchema = new mongoose.Schema(
     },
     submissionType: {
       type: String,
-      enum: ["DIGITAL", "UPLOAD"],
+      enum: ["DIGITAL", "UPLOAD", "pdf_upload", "digital_handwriting"],
       default: "DIGITAL",
       index: true,
     },
@@ -164,6 +220,18 @@ const answerSheetSchema = new mongoose.Schema(
     uploadedFileUrl: {
       type: String,
       trim: true,
+    },
+    documentReference: {
+      type: String,
+      trim: true,
+    },
+    originalImageReference: {
+      type: String,
+      trim: true,
+    },
+    handwrittenData: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
     },
     fileType: {
       type: String,
@@ -179,10 +247,20 @@ const answerSheetSchema = new mongoose.Schema(
         "Uploaded",
         "HWR Processing",
         "AI Evaluation",
+        "Awaiting Answer Key",
+        "Evaluated",
+        "Evaluation Failed",
         "Faculty Review",
+        "Completed",
+        "COMPLETED",
         "Published",
         "Failed",
       ],
+      index: true,
+    },
+    fastapiSheetId: {
+      type: String,
+      trim: true,
       index: true,
     },
     attemptNo: {
@@ -208,13 +286,37 @@ const answerSheetSchema = new mongoose.Schema(
     },
     processingStatus: {
       type: String,
-      enum: ["uploaded", "processing", "completed", "failed", "ready_for_evaluation"],
+      enum: [
+        "uploaded",
+        "processing",
+        "completed",
+        "failed",
+        "ready_for_evaluation",
+        "COMPLETED",
+        "PROCESSING",
+        "FAILED",
+      ],
       default: "uploaded",
       index: true,
     },
+    ocrProvider: {
+      type: String,
+      trim: true,
+      default: "textract",
+    },
     ocrStatus: {
       type: String,
-      enum: ["pending", "processing", "completed", "failed"],
+      enum: [
+        "pending",
+        "processing",
+        "completed",
+        "failed",
+        "PENDING",
+        "PROCESSING",
+        "COMPLETED",
+        "FAILED",
+        "Digital (Direct)",
+      ],
       default: "pending",
     },
     segmentationStatus: {
@@ -234,23 +336,65 @@ const answerSheetSchema = new mongoose.Schema(
         width: Number,
         height: Number,
         processingStatus: String,
+        rawText: String,
+        extractedText: String,
+        originalOcrText: String,
+        suggestedCorrectedText: String,
+        verifiedText: String,
+        confidence: Number,
+        provider: { type: String, default: "textract" },
+        wordConfidence: Array,
+        boundingBoxes: Array,
+        textLayerType: String,
+        reviewStatus: String,
+        manualCorrectionStatus: { type: String, default: "UNMODIFIED" },
+        preprocessingMetadata: { type: mongoose.Schema.Types.Mixed, default: {} },
       },
     ],
+    originalOcrText: {
+      type: String,
+      trim: true,
+    },
     extractedText: {
       type: String,
       trim: true,
     },
+    digitizedText: {
+      type: String,
+      trim: true,
+    },
+    questionWiseAnswers: {
+      type: Array,
+      default: [],
+    },
     digital_answers: [
       {
         question_number: String,
-        question_id: mongoose.Schema.Types.ObjectId,
+        normalized_question_number: String,
+        question_id: mongoose.Schema.Types.Mixed,
         question_text: String,
         max_marks: Number,
         text: String,
         answer_text: String,
         recognizedText: String,
+        original_ocr_text: String,
+        originalOcrText: String,
+        suggested_corrected_text: String,
+        suggestedCorrectedText: String,
+        verified_text: String,
+        verifiedText: String,
+        provider: { type: String, default: "textract" },
+        word_confidence: Array,
+        bounding_boxes: Array,
+        source_image_reference: String,
+        generated_ocr_image_reference: String,
+        review_status: String,
+        manual_correction_status: { type: String, default: "UNMODIFIED" },
+        manualCorrectionStatus: { type: String, default: "UNMODIFIED" },
+        hwrStatus: String,
         handwrittenData: String,
         strokes: Array,
+        pages: Array,
         page_number: Number,
         confidence: Number,
         evaluation: {
@@ -271,7 +415,11 @@ const answerSheetSchema = new mongoose.Schema(
             evaluatedAt: Date,
           },
           facultyEvaluation: {
-            status: { type: String, enum: ["pending", "approved", "modified", "re_evaluation_requested"], default: "pending" },
+            status: {
+              type: String,
+              enum: ["pending", "approved", "modified", "re_evaluation_requested"],
+              default: "pending",
+            },
             finalMarks: Number,
             comment: String,
             reviewedAt: Date,
@@ -426,6 +574,67 @@ answerSheetSchema.index({ exam: 1, isDeleted: 1 });
 answerSheetSchema.index({ student: 1, exam: 1, isDeleted: 1 });
 answerSheetSchema.index({ submissionStatus: 1, isDeleted: 1 });
 
+answerSheetSchema.pre("save", function (next) {
+  if (this.uploadedFileUrl && !this.documentReference) {
+    this.documentReference = this.uploadedFileUrl;
+  } else if (this.documentReference && !this.uploadedFileUrl) {
+    this.uploadedFileUrl = this.documentReference;
+  }
+
+  if (this.extractedText && !this.digitizedText) {
+    this.digitizedText = this.extractedText;
+  } else if (this.digitizedText && !this.extractedText) {
+    this.extractedText = this.digitizedText;
+  }
+
+  if (!this.originalOcrText && (this.extractedText || this.digitizedText)) {
+    this.originalOcrText = this.extractedText || this.digitizedText;
+  }
+
+  if (!this.ocrProvider) {
+    const firstAnsProvider =
+      (Array.isArray(this.answers) && this.answers.find((a) => a && a.provider)?.provider) ||
+      (Array.isArray(this.digital_answers) && this.digital_answers.find((a) => a && a.provider)?.provider) ||
+      (Array.isArray(this.pages) && this.pages.find((p) => p && p.provider)?.provider);
+    this.ocrProvider = firstAnsProvider || process.env.HWR_PROVIDER || "textract";
+  }
+
+  if (
+    (!Array.isArray(this.questionWiseAnswers) || this.questionWiseAnswers.length === 0) &&
+    Array.isArray(this.digital_answers) &&
+    this.digital_answers.length > 0
+  ) {
+    this.questionWiseAnswers = this.digital_answers.map((da, idx) => ({
+      questionNumber: String(da.question_number || da.normalized_question_number || idx + 1),
+      questionId: da.question_id,
+      digitizedText: da.text || da.answer_text || da.recognizedText || "",
+      originalOcrText: da.original_ocr_text || da.originalOcrText || da.text || da.answer_text || "",
+      confidence: da.confidence ?? 0.94,
+      provider: da.provider || this.ocrProvider || "textract",
+      pageNumber: da.page_number || 1,
+      manualCorrectionStatus: da.manual_correction_status || da.manualCorrectionStatus || "UNMODIFIED",
+    }));
+  } else if (
+    (!Array.isArray(this.questionWiseAnswers) || this.questionWiseAnswers.length === 0) &&
+    Array.isArray(this.answers) &&
+    this.answers.length > 0
+  ) {
+    this.questionWiseAnswers = this.answers.map((ans, idx) => ({
+      questionNumber: String(idx + 1),
+      questionId: ans.questionId,
+      digitizedText: ans.verifiedText || ans.recognizedText || "",
+      originalOcrText: ans.originalOcrText || ans.recognizedText || "",
+      confidence: ans.confidence ?? 0.94,
+      provider: ans.provider || this.ocrProvider || "textract",
+      pageNumber: ans.pageNumber || 1,
+      manualCorrectionStatus: ans.manualCorrectionStatus || "UNMODIFIED",
+    }));
+  }
+
+  next();
+});
+
 const AnswerSheet = mongoose.model("AnswerSheet", answerSheetSchema);
 export default AnswerSheet;
 export { AnswerSheet };
+

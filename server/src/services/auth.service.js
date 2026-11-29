@@ -1,6 +1,8 @@
 import jwt from "jsonwebtoken";
+import mongoose from "mongoose";
 import User from "../models/User.js";
 import env from "../config/env.js";
+import { databaseState } from "../config/db.js";
 import ApiError from "../utils/ApiError.js";
 import { STATUS_CODES } from "../constants/statusCodes.js";
 import { MESSAGES } from "../constants/messages.js";
@@ -10,36 +12,153 @@ import { generateAccessToken, generateRefreshToken } from "../utils/generateToke
 // to support local verification even if MongoDB is not running locally.
 const mockUsersDb = [
   {
-    _id: "mock-student-id",
-    id: "mock-student-id",
-    name: "Demo Student",
+    _id: "665f1a2b3c4d5e6f7a8b9c01",
+    id: "665f1a2b3c4d5e6f7a8b9c01",
+    name: "Alex Johnson",
     email: "student@university.edu",
     password: "password",
     role: "student",
-    rollNo: "STU-001",
+    rollNo: "24-CSE-0042",
+    studentId: "24-CSE-0042",
+    department: "CSE",
+    semester: 5,
     isActive: true,
     createdAt: new Date(),
     updatedAt: new Date(),
   },
   {
-    _id: "mock-faculty-id",
-    id: "mock-faculty-id",
-    name: "Demo Faculty",
+    _id: "665f1a2b3c4d5e6f7a8b9c02",
+    id: "665f1a2b3c4d5e6f7a8b9c02",
+    name: "Dr. Sarah Jenkins",
     email: "faculty@university.edu",
     password: "password",
     role: "faculty",
     employeeId: "FAC-001",
+    lecturerId: "FAC-001",
+    department: "CSE",
     isActive: true,
     createdAt: new Date(),
     updatedAt: new Date(),
   },
   {
-    _id: "mock-admin-id",
-    id: "mock-admin-id",
-    name: "Demo Admin",
+    _id: "665f1a2b3c4d5e6f7a8b9c03",
+    id: "665f1a2b3c4d5e6f7a8b9c03",
+    name: "System Administrator",
     email: "admin@university.edu",
     password: "password",
     role: "admin",
+    employeeId: "ADM-001",
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  },
+  {
+    _id: "665f1a2b3c4d5e6f7a8b9c04",
+    id: "665f1a2b3c4d5e6f7a8b9c04",
+    name: "Test Student",
+    email: "student@test.com",
+    password: "Password123!",
+    role: "student",
+    rollNo: "STU001",
+    studentId: "STU001",
+    department: "CSE",
+    semester: 5,
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  },
+  {
+    _id: "665f1a2b3c4d5e6f7a8b9c05",
+    id: "665f1a2b3c4d5e6f7a8b9c05",
+    name: "Test Faculty",
+    email: "faculty@test.com",
+    password: "Password123!",
+    role: "faculty",
+    employeeId: "FAC001",
+    lecturerId: "FAC001",
+    department: "CSE",
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  },
+  {
+    _id: "665f1a2b3c4d5e6f7a8b9c06",
+    id: "665f1a2b3c4d5e6f7a8b9c06",
+    name: "Test Admin",
+    email: "admin@test.com",
+    password: "Password123!",
+    role: "admin",
+    employeeId: "ADM001",
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  },
+  {
+    _id: "665f1a2b3c4d5e6f7a8b9c07",
+    id: "665f1a2b3c4d5e6f7a8b9c07",
+    name: "Student CE",
+    email: "studentCE@gmail.com",
+    password: "Password123!",
+    role: "student",
+    rollNo: "STUDCE001",
+    studentId: "STUDCE001",
+    department: "CE",
+    semester: 5,
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  },
+  {
+    _id: "665f1a2b3c4d5e6f7a8b9c08",
+    id: "665f1a2b3c4d5e6f7a8b9c08",
+    name: "CE Faculty",
+    email: "cefaculty@gmail.com",
+    password: "Password123!",
+    role: "faculty",
+    employeeId: "LECCE001",
+    lecturerId: "LECCE001",
+    department: "CE",
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  },
+  {
+    _id: "665f1a2b3c4d5e6f7a8b9c09",
+    id: "665f1a2b3c4d5e6f7a8b9c09",
+    name: "Demo Student",
+    email: "student@demo.com",
+    password: "password123",
+    role: "student",
+    rollNo: "24-CSE-0099",
+    studentId: "24-CSE-0099",
+    department: "CSE",
+    semester: 5,
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  },
+  {
+    _id: "665f1a2b3c4d5e6f7a8b9c10",
+    id: "665f1a2b3c4d5e6f7a8b9c10",
+    name: "Demo Faculty",
+    email: "faculty@demo.com",
+    password: "password123",
+    role: "faculty",
+    employeeId: "FAC-099",
+    lecturerId: "FAC-099",
+    department: "CSE",
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  },
+  {
+    _id: "665f1a2b3c4d5e6f7a8b9c11",
+    id: "665f1a2b3c4d5e6f7a8b9c11",
+    name: "Demo Admin",
+    email: "admin@demo.com",
+    password: "password123",
+    role: "admin",
+    employeeId: "ADM-099",
     isActive: true,
     createdAt: new Date(),
     updatedAt: new Date(),
@@ -204,14 +323,11 @@ export const refreshAccessTokens = async (token) => {
 
 // Helper checking if db is disconnected and in mock mode
 function isDatabaseMockMode() {
-  // If the env runs and db.js has updated the databaseState
-  let state = "Connected";
-  import("../config/db.js")
-    .then((dbModule) => {
-      state = dbModule.databaseState;
-    })
-    .catch(() => {});
-  return process.env.DB_MOCK_FALLBACK === "true" || state.includes("Mock");
+  return (
+    process.env.DB_MOCK_FALLBACK === "true" ||
+    databaseState.includes("Mock") ||
+    mongoose.connection.readyState !== 1
+  );
 }
 
 export default {

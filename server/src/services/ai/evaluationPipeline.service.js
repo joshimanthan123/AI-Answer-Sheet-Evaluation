@@ -57,7 +57,28 @@ export class EvaluationPipelineService {
       throw new ApiError(STATUS_CODES.BAD_REQUEST, "OCR_NOT_COMPLETED");
     }
 
-    // Eligibility check: Segmented answers exist
+    // Eligibility check: Segmented answers exist (synthesize from digital_answers if needed)
+    if ((!answerSheet.answers || answerSheet.answers.length === 0) && Array.isArray(answerSheet.digital_answers) && answerSheet.digital_answers.length > 0) {
+      answerSheet.answers = answerSheet.digital_answers.map((da, idx) => {
+        const qNum = parseInt(String(da.question_number || da.normalized_question_number || idx + 1).replace(/\D/g, ""), 10) || idx + 1;
+        const matchedQ = (exam.questions || []).find((q) => Number(q.questionNumber) === qNum) || (exam.questions || [])[idx];
+        const recText = da.text || da.answer_text || da.recognizedText || "";
+        return {
+          questionId: da.question_id || matchedQ?._id,
+          questionNumber: qNum,
+          handwrittenData: da.handwrittenData || "",
+          recognizedText: recText,
+          originalOcrText: da.original_ocr_text || recText,
+          suggestedCorrectedText: da.suggested_corrected_text || recText,
+          hwrStatus: "Completed",
+          confidence: da.confidence !== undefined ? da.confidence : 0.9,
+          confidenceLevel: (da.confidence !== undefined ? da.confidence : 0.9) >= 0.8 ? "HIGH" : "MEDIUM",
+          submissionTime: new Date(),
+        };
+      });
+      await answerSheet.save();
+    }
+
     if (!answerSheet.answers || answerSheet.answers.length === 0) {
       throw new ApiError(STATUS_CODES.BAD_REQUEST, "NO_DIGITAL_ANSWERS");
     }
@@ -75,11 +96,14 @@ export class EvaluationPipelineService {
       throw new ApiError(STATUS_CODES.BAD_REQUEST, "ANSWER_KEY_NOT_FOUND");
     }
 
-
-    // Resolve question references & Validate max marks
+    // Resolve question references & Validate max marks (supporting q.maximumMarks or q.marks)
     for (const q of exam.questions) {
-      if (q.maximumMarks === undefined || q.maximumMarks <= 0 || isNaN(q.maximumMarks)) {
+      const resolvedMaxMarks = q.maximumMarks !== undefined ? Number(q.maximumMarks) : Number(q.marks);
+      if (!resolvedMaxMarks || resolvedMaxMarks <= 0 || isNaN(resolvedMaxMarks)) {
         throw new ApiError(STATUS_CODES.BAD_REQUEST, "INVALID_MAX_MARKS");
+      }
+      if (q.maximumMarks === undefined) {
+        q.maximumMarks = resolvedMaxMarks;
       }
     }
 
@@ -92,14 +116,21 @@ export class EvaluationPipelineService {
       }
     }
 
-    // Concurrency Lock Check using atomic update
+    // Concurrency Lock Check using atomic update (allow reEvaluate or recovery if lock is stale > 2 minutes)
     const attemptsCount = (answerSheet.evaluationAttempt || 0) + 1;
+    const staleLockCutoff = new Date(Date.now() - 2 * 60 * 1000);
 
-    const query = {
-      _id: answerSheetId,
-      isDeleted: false,
-      evaluationStatus: { $nin: ACTIVE_EVALUATION_STATES },
-    };
+    const query = reEvaluate
+      ? { _id: answerSheetId, isDeleted: false }
+      : {
+          _id: answerSheetId,
+          isDeleted: false,
+          $or: [
+            { evaluationStatus: { $nin: ACTIVE_EVALUATION_STATES } },
+            { evaluationStartedAt: { $lt: staleLockCutoff } },
+            { evaluationStartedAt: null },
+          ],
+        };
 
     const updateData = {
       $set: {
@@ -346,8 +377,19 @@ export class EvaluationPipelineService {
           continue;
         }
 
+        const effectiveRecognizedText = answerData
+          ? (
+              answerData.verifiedText ||
+              answerData.verified_text ||
+              answerData.recognizedText ||
+              answerData.text ||
+              answerData.answer_text ||
+              ""
+            ).trim()
+          : "";
+
         // Handle case where student answer is empty or whitespace-only
-        if (!answerData || !answerData.recognizedText || !answerData.recognizedText.trim()) {
+        if (!answerData || !effectiveRecognizedText) {
           logger.info(`Empty student answer for Q${examQuestion.questionNumber}. Skipping LLM call and assigning 0 marks.`);
           const defaultCriteria = rubricList.map((rub) => ({
             criterion: rub.criterion || rub.criteria || "General Correctness",
@@ -414,7 +456,7 @@ export class EvaluationPipelineService {
 
         try {
           // --- STAGE 2.1: RETRIEVE APPROVED REFERENCE EVIDENCE & BUILD PROMPT ---
-          const studentOCRText = answerData.recognizedText;
+          const studentOCRText = effectiveRecognizedText;
 
           let references = [];
           try {
@@ -839,8 +881,11 @@ export class EvaluationPipelineService {
       if (finalStatus === "READY_FOR_FACULTY_REVIEW") {
         answerSheet.submissionStatus = "Faculty Review";
         answerSheet.reviewStatus = "READY_FOR_FACULTY_REVIEW";
+        answerSheet.uploadStatus = "Evaluated";
       } else {
         answerSheet.submissionStatus = "Pending AI Evaluation";
+        answerSheet.uploadStatus =
+          finalStatus === "EVALUATION_FAILED" ? "Evaluation Failed" : "Partially Evaluated";
         answerSheet.evaluationError =
           finalStatus === "EVALUATION_FAILED" ? "All questions failed evaluation." : null;
       }

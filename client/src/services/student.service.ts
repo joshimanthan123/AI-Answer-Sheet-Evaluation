@@ -20,33 +20,47 @@ export const studentService = {
 
   getEvaluations: async (): Promise<any[]> => {
     const response = await apiClient.get('/student/results');
-    const results = response.data?.data || response.data || [];
+    const raw = response.data?.data || response.data || [];
+    const results = Array.isArray(raw) ? raw : (Array.isArray(raw.results) ? raw.results : []);
     return results.map((res: any) => ({
-      id: res.id || res._id,
-      fileName: 'Optical Scan Paper.pdf',
-      subjectName: res.subjectName || 'Unknown Subject',
+      id: res.answerSheetId || res.id || res._id,
+      fileName: res.uploadedFileName || 'Optical Scan Paper.pdf',
+      subjectName: res.subjectName || res.course || 'Unknown Subject',
       examName: res.examName || 'Semester Placement',
       status: res.status === 'approved' || res.status === 'finalized' ? 'evaluated' : 'pending',
       inkColor: 'blue',
       scanDpi: 300,
-      evaluationId: res.id || res._id
+      evaluationId: res.evaluationId || res.answerSheetId || res.id || res._id
     }));
   },
 
   getResults: async (): Promise<any[]> => {
     const response = await apiClient.get('/student/results');
-    const records = response.data?.data || response.data || [];
-    return records.map((res: any) => ({
-      id: res.answerSheetId || res.id || res._id,
-      examName: res.examName,
-      subjectName: res.course || res.subjectName || 'Subject',
-      finalScore: res.totalFinalMarks !== undefined ? res.totalFinalMarks : (res.finalScore || 0),
-      totalScore: res.maximumMarks !== undefined ? res.maximumMarks : (res.totalScore || 10),
-      grade: res.grade || 'F',
-      date: res.publishedAt ? new Date(res.publishedAt).toLocaleDateString() : (res.date || 'N/A'),
-      status: 'approved',
-      percentage: res.percentage || 0
-    }));
+    const raw = response.data?.data || response.data || [];
+    const records = Array.isArray(raw) ? raw : (Array.isArray(raw.results) ? raw.results : []);
+    return records.map((res: any) => {
+      const finalScore = res.totalFinalMarks !== undefined ? res.totalFinalMarks : (res.finalScore ?? res.obtainedMarks ?? 0);
+      const totalScore = res.maximumMarks !== undefined ? res.maximumMarks : (res.totalScore ?? res.totalMarks ?? 100);
+      const percentage = res.percentage !== undefined
+        ? Number(res.percentage)
+        : (totalScore > 0 ? Number(((finalScore / totalScore) * 100).toFixed(1)) : 0);
+      return {
+        id: res.answerSheetId || res.id || res._id,
+        answerSheetId: res.answerSheetId || res.id || res._id,
+        evaluationId: res.evaluationId || res.id || res._id,
+        examId: res.examId,
+        examName: res.examName || res.examTitle || 'Examination',
+        subjectName: res.subjectName || res.course || 'Subject',
+        subjectCode: res.subjectCode || '',
+        finalScore,
+        totalScore,
+        grade: res.grade || 'N/A',
+        date: res.publishedAt ? new Date(res.publishedAt).toLocaleDateString() : (res.date || 'N/A'),
+        status: res.status || 'approved',
+        resultStatus: res.resultStatus || (percentage >= 40 ? 'PASS' : 'FAIL'),
+        percentage
+      };
+    });
   },
 
   getResultDetails: async (answerSheetId: string): Promise<any> => {
@@ -65,8 +79,45 @@ export const studentService = {
     limit?: number;
     search?: string;
   }): Promise<any> => {
-    const response = await apiClient.get('/student/exams', { params });
-    return response.data;
+    let response: any;
+    try {
+      response = await apiClient.get('/student/exams', { params });
+    } catch {
+      response = await apiClient.get('/exams', { params });
+    }
+    const payload = response?.data;
+    const rawList = Array.isArray(payload)
+      ? payload
+      : Array.isArray(payload?.exams)
+      ? payload.exams
+      : Array.isArray(response?.exams)
+      ? response.exams
+      : [];
+    const normalizedList = rawList.map((ex: any) => ({
+      ...ex,
+      id: ex.id || ex._id,
+      _id: ex._id || ex.id,
+      title: ex.title || ex.name || 'Untitled Exam',
+      name: ex.name || ex.title || 'Untitled Exam',
+      subject: typeof ex.subject === 'object' && ex.subject !== null
+        ? (ex.subject.name || ex.subjectName || 'General')
+        : (ex.subject || ex.subjectName || 'General'),
+      subjectObj: typeof ex.subject === 'object' ? ex.subject : null,
+      subjectName: ex.subjectName || (typeof ex.subject === 'object' ? ex.subject?.name : ex.subject) || 'General',
+      subjectCode: ex.subjectCode || (typeof ex.subject === 'object' ? ex.subject?.code : '') || 'EXAM'
+    }));
+    const pagination = payload?.pagination || response?.meta || response?.pagination || {
+      total: normalizedList.length,
+      page: params?.page || 1,
+      limit: params?.limit || 10,
+      totalPages: Math.max(1, Math.ceil(normalizedList.length / (params?.limit || 10)))
+    };
+    const hybrid: any = [...normalizedList];
+    hybrid.success = response?.success !== false;
+    hybrid.exams = normalizedList;
+    hybrid.data = normalizedList;
+    hybrid.pagination = pagination;
+    return hybrid;
   },
 
   getExamById: async (examId: string): Promise<any> => {
@@ -94,8 +145,8 @@ export const studentService = {
     return response.data?.data || response.data;
   },
 
-  submitExam: async (examId: string): Promise<any> => {
-    const response = await apiClient.post(`/student/exams/${examId}/submit`);
+  submitExam: async (examId: string, payload?: any): Promise<any> => {
+    const response = await apiClient.post(`/student/exams/${examId}/submit`, payload || {});
     return response.data?.data || response.data;
   },
 

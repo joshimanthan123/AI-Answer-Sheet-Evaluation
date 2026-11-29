@@ -3,7 +3,16 @@
   "version": "1.0.0",
   "description": "Playwright End-to-End Testing Suite for AI-Based Automated Answer Sheet Evaluation System",
   "type": "module",
+  "workspaces": [
+    "client",
+    "server"
+  ],
   "scripts": {
+    "build:frontend": "npm run build --workspace=client",
+    "build": "npm run build --workspace=client",
+    "lint": "npm run build --workspace=client",
+    "dev": "node -e \"if(!require('fs').existsSync('client/dist/index.html'))require('child_process').execSync('npm run build:frontend',{stdio:'inherit'})\" && node server/server.js",
+    "start": "node server/server.js",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
     "test:e2e:ui": "playwright test --ui",

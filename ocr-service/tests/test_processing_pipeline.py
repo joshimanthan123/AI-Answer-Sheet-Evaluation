@@ -191,10 +191,68 @@ class TestAnswerSheetProcessingPipeline(unittest.TestCase):
             }
         )
 
+    async def test_enqueue_for_processing_with_content_type_and_sheet_id(self):
+        """Regression test: FastAPI upload route passes content_type and sheet_id to enqueue_for_processing."""
+        self.mock_repo.create.return_value = None
+        custom_sheet_id = "68fe21300000000000000001"
+
+        sheet = await self.processing_service.enqueue_for_processing(
+            student_id="student-1",
+            exam_id="exam-2",
+            filename="Handwritten page1.jpg",
+            content_type="image/jpeg",
+            content=self.valid_jpg_bytes,
+            sheet_id=custom_sheet_id,
+        )
+
+        self.assertEqual(str(sheet.id), custom_sheet_id)
+        self.assertEqual(sheet.mime_type, "image/jpeg")
+        self.assertEqual(sheet.processing_status, AnswerSheetStatus.QUEUED)
+
+    async def test_process_sheet_task_propagates_page_error_details(self):
+        """Regression test: When all pages fail OCR, the underlying provider exception is preserved in error_message."""
+        sheet_id = "failed-ocr-sheet"
+        mock_sheet = MagicMock(
+            id=sheet_id,
+            student_id="student-1",
+            exam_id="exam-2",
+            original_filename="Handwritten page1.jpg",
+            original_format="IMAGE",
+            processing_status=AnswerSheetStatus.QUEUED,
+            processing_progress=0,
+            current_step="Queued",
+            processing_attempt=0,
+            processing_history=[],
+        )
+        self.mock_repo.get.return_value = mock_sheet
+        self.mock_repo.update.side_effect = lambda sid, fields: MagicMock(id=sid, **fields)
+
+        self.storage.upload(f"student-1/{sheet_id}/original/source.jpg", self.valid_jpg_bytes)
+        dummy_img = np.zeros((100, 100, 3), dtype=np.uint8)
+        self.mock_preprocessor.load.return_value = dummy_img
+        mock_prep_res = MagicMock()
+        mock_prep_res.processed = dummy_img
+        self.mock_preprocessor.preprocess.return_value = mock_prep_res
+        self.mock_hwr.recognize_handwriting.side_effect = RuntimeError(
+            "Textract HWR Engine failure on page 1: Amazon Textract temporary AWS session token expired (ExpiredTokenException)"
+        )
+
+        await self.processing_service.process_sheet_task(sheet_id)
+
+        failed_updates = [
+            call[0][1]
+            for call in self.mock_repo.update.call_args_list
+            if call[0][1].get("processing_status") == AnswerSheetStatus.FAILED
+        ]
+        self.assertEqual(len(failed_updates), 1)
+        self.assertIn("ExpiredTokenException", failed_updates[0].get("error_message", ""))
+
     def test_run_local_tasks(self):
         import asyncio
         asyncio.run(self.test_enqueue_for_processing_success())
+        asyncio.run(self.test_enqueue_for_processing_with_content_type_and_sheet_id())
         asyncio.run(self.test_process_sheet_task_success())
+        asyncio.run(self.test_process_sheet_task_propagates_page_error_details())
         asyncio.run(self.test_reprocess_sheet_success())
 
 

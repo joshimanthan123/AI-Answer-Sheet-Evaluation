@@ -3,6 +3,7 @@ import { useParams, Link, useNavigate } from 'react-router-dom';
 import { examService, Exam, Question, RubricItem } from '../../services/exam.service';
 import { useNotifications } from '../../context/NotificationContext';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
+import { getErrorMessage } from '../../utils/fileDownload';
 
 export const AnswerKey: React.FC = () => {
   const { id } = useParams<{ id: string }>();
@@ -49,7 +50,7 @@ export const AnswerKey: React.FC = () => {
       }
     } catch (err: any) {
       console.error(err);
-      addToast('Failed to retrieve exam details.', 'error');
+      addToast(getErrorMessage(err, 'Failed to retrieve exam details.'), 'error');
     } finally {
       setLoading(false);
     }
@@ -312,7 +313,7 @@ export const AnswerKey: React.FC = () => {
       addToast(`Evaluation configuration saved successfully! (Version ${newVersionNum})`, 'success');
     } catch (err: any) {
       console.error(err);
-      const errMsg = err.response?.data?.message || 'Failed to save evaluation configuration.';
+      const errMsg = getErrorMessage(err, 'Failed to save evaluation configuration.');
       setValidationError(errMsg);
       addToast(errMsg, 'error');
     } finally {
@@ -329,7 +330,7 @@ export const AnswerKey: React.FC = () => {
       addToast('Answer Key finalized and locked.', 'success');
     } catch (err: any) {
       console.error(err);
-      const errMsg = err.response?.data?.message || 'Failed to lock answer key.';
+      const errMsg = getErrorMessage(err, 'Failed to lock answer key.');
       addToast(errMsg, 'error');
     } finally {
       setSaving(false);
@@ -345,7 +346,7 @@ export const AnswerKey: React.FC = () => {
       addToast('Answer key unlocked and set to Draft.', 'success');
     } catch (err: any) {
       console.error(err);
-      addToast('Failed to unlock answer key.', 'error');
+      addToast(getErrorMessage(err, 'Failed to unlock answer key.'), 'error');
     } finally {
       setSaving(false);
     }

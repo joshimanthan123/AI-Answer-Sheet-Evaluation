@@ -14,27 +14,22 @@ const requiredEnv = ["JWT_ACCESS_SECRET", "JWT_REFRESH_SECRET"];
 const missingEnv = requiredEnv.filter((key) => !process.env[key]);
 
 if (missingEnv.length > 0) {
-  // Rather than crashing in test/dev, we log standard warning or throw in prod
-  if (process.env.NODE_ENV === "production") {
-    throw new Error(`Missing mandatory environment variables: ${missingEnv.join(", ")}`);
-  } else {
-    // Inject fallback keys for easy local development
-    process.env.JWT_ACCESS_SECRET =
-      process.env.JWT_ACCESS_SECRET || "default_local_dev_access_secret_1234567890";
-    process.env.JWT_REFRESH_SECRET =
-      process.env.JWT_REFRESH_SECRET || "default_local_dev_refresh_secret_1234567890";
-    // eslint-disable-next-line no-console
-    console.warn(
-      `[Config Warning] Missing local secrets ${missingEnv.join(", ")}, fallback defaults applied.`
-    );
-  }
+  // Inject fallback keys for preview/container deployment if not explicitly provided
+  process.env.JWT_ACCESS_SECRET =
+    process.env.JWT_ACCESS_SECRET || "default_local_dev_access_secret_1234567890";
+  process.env.JWT_REFRESH_SECRET =
+    process.env.JWT_REFRESH_SECRET || "default_local_dev_refresh_secret_1234567890";
+  // eslint-disable-next-line no-console
+  console.warn(
+    `[Config Warning] Missing local secrets ${missingEnv.join(", ")}, fallback defaults applied.`
+  );
 }
 
 const env = {
-  PORT: parseInt(process.env.PORT || "5000", 10),
+  PORT: parseInt(process.env.APP_PORT || "3000", 10),
   NODE_ENV: process.env.NODE_ENV || "development",
   MONGODB_URI: process.env.MONGODB_URI || "mongodb://localhost:27017/ai_evaluation_db",
-  CORS_ORIGIN: process.env.CORS_ORIGIN || "http://localhost:5173",
+  CORS_ORIGIN: process.env.CORS_ORIGIN || "http://localhost:3000",
   JWT: {
     ACCESS_SECRET: process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET,
     REFRESH_SECRET: process.env.JWT_REFRESH_SECRET,
@@ -50,7 +45,9 @@ const env = {
     SIMILARITY_THRESHOLD: parseFloat(process.env.SIMILARITY_THRESHOLD || "0.7"),
     MAX_RETRIES: parseInt(process.env.MAX_RETRIES || "3", 10),
     HWR_PROVIDER: process.env.HWR_PROVIDER || "textract",
+    HWR_SECONDARY_PROVIDER: process.env.HWR_SECONDARY_PROVIDER || "paddle",
   },
 };
 
+export { env };
 export default env;

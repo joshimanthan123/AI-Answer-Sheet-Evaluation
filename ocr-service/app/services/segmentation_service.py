@@ -1,279 +1,248 @@
 import time
-import logging
-import re
-from typing import List, Union, Optional
-from app.config import settings
-from app.models.hwr_models import HWRResult, HWRLine
+from typing import List, Union, Dict, Any, Tuple
+from app.models.hwr_models import HWRResult, HWRLine, HWRWord
 from app.models.segmentation_models import SegmentedAnswer, AnswerMetadata, SegmentationResult
-from app.utils.question_detector import parse_question_number
-from app.utils.confidence_utils import calculate_average_confidence, classify_confidence
+from app.utils.question_detector import QuestionDetector, QuestionMatch
+from app.config import settings
+import logging
 
-logger = logging.getLogger("app.services.segmentation_service")
+logger = logging.getLogger("app.services.segmentation")
 
 
 class AnswerSegmentationService:
     """
-    Stateless high-level service to segment transcribed OCR documents into
-    question-wise answers. Evaluates line-telemetry and raises programmatic warnings.
+    Production-grade service orchestrating multi-page question header detection,
+    continuation merging, word-level confidence preservation, and diagnostic warning generation.
     """
 
     @staticmethod
-    def extract_numeric_part(q_name: str) -> Optional[int]:
-        """Utility to pull the first numeric digit from localized key tags."""
-        match = re.search(r'\d+', q_name)
-        return int(match.group(0)) if match else None
+    def _build_answer(
+        match: QuestionMatch,
+        lines_with_meta: List[Tuple[int, int, HWRLine]],
+        start_idx: int,
+        end_idx: int,
+        include_first_line: bool = False,
+    ) -> SegmentedAnswer:
+        """
+        Helper method to construct a SegmentedAnswer from an accumulated block of lines.
+        """
+        text_lines = []
+        original_lines = []
+        confidences = []
+        pages = []
+        words_list: List[Dict[str, Any]] = []
+        bboxes_list: List[Any] = []
+
+        for page_num, _, _ in lines_with_meta:
+            pages.append(page_num)
+
+        # Include trailing answer/topic text written on the same line as the question header
+        if not include_first_line and match.trailing_text and match.trailing_text.strip():
+            trailing = match.trailing_text.strip()
+            text_lines.append(trailing)
+            original_lines.append(trailing)
+            if lines_with_meta:
+                header_line = lines_with_meta[0][2]
+                confidences.append(header_line.confidence)
+                if header_line.boundingBox:
+                    bboxes_list.append(header_line.boundingBox)
+                if getattr(header_line, "words", None):
+                    for w in header_line.words:
+                        words_list.append(w.model_dump() if hasattr(w, "model_dump") else dict(w))
+
+        # Iterate through accumulated body lines (or all lines for no-header fallback)
+        body_tuples = lines_with_meta if include_first_line else (lines_with_meta[1:] if len(lines_with_meta) > 1 else [])
+
+        for page_num, global_idx, line in body_tuples:
+            stripped = line.text.strip()
+            if stripped:
+                text_lines.append(stripped)
+                original_lines.append(stripped)
+                confidences.append(line.confidence)
+                if line.boundingBox:
+                    bboxes_list.append(line.boundingBox)
+                if getattr(line, "words", None):
+                    for w in line.words:
+                        words_list.append(w.model_dump() if hasattr(w, "model_dump") else dict(w))
+
+        avg_conf = sum(confidences) / len(confidences) if confidences else 0.0
+        full_text = "\n".join(text_lines).strip()
+
+        page_start = min(pages) if pages else 1
+        page_end = max(pages) if pages else 1
+        source_pages = sorted(list(set(pages))) if pages else [1]
+
+        body_line_count = len(text_lines)
+
+        if avg_conf >= 0.85:
+            conf_level = "HIGH"
+        elif avg_conf >= 0.60:
+            conf_level = "MEDIUM"
+        else:
+            conf_level = "LOW"
+
+        return SegmentedAnswer(
+            question_number=match.question_number,
+            normalized_question_number=match.normalized_question_number,
+            original_header=match.original_header,
+            answer_text=full_text,
+            confidence=round(avg_conf, 4),
+            start_line=start_idx,
+            end_line=end_idx,
+            metadata=AnswerMetadata(
+                page_start=page_start,
+                page_end=page_end,
+                line_count=body_line_count,
+                extra_info={
+                    "word_confidence": words_list,
+                    "bounding_boxes": bboxes_list,
+                    "original_ocr_text": "\n".join(original_lines).strip(),
+                    "header_trailing_text": match.trailing_text,
+                }
+            ),
+            confidence_level=conf_level,
+            source_pages=source_pages,
+            status="READY_FOR_EVALUATION"
+        )
 
     @classmethod
-    def segment_answers(
-        cls, 
-        hwr_input: Union[HWRResult, List[HWRResult]]
-    ) -> SegmentationResult:
+    def segment_answers(cls, hwr_input: Union[HWRResult, List[HWRResult]]) -> SegmentationResult:
         """
-        Segments a single page HWRResult or multi-page List[HWRResult] into question-based answer blocks.
-        
-        Args:
-            hwr_input: Single or sequential list of OCR document page transcripts.
-            
-        Returns:
-            SegmentationResult: Mapped answers and collection of diagnostic logs.
+        Segments single or multi-page HWRResult inputs into structured question-answer blocks.
         """
-        start_exec = time.time()
-        logger.info("Initializing answer segmentation process...")
-        
-        # 1. Flatten all lines with page and indexing metadata
-        flat_lines = []
-        if isinstance(hwr_input, list):
-            for page_idx, page_result in enumerate(hwr_input):
-                page_num = page_idx + 1
-                for line_idx, line in enumerate(page_result.lines):
-                    flat_lines.append((line, page_num, line_idx + 1))
-        else:
-            for line_idx, line in enumerate(hwr_input.lines):
-                flat_lines.append((line, 1, line_idx + 1))
-                
-        # 2. Iterate and split along discovered question boundaries
-        answers_list: List[SegmentedAnswer] = []
-        duplicate_questions: List[str] = []
+        start_time = time.time()
+
+        pages: List[HWRResult] = hwr_input if isinstance(hwr_input, list) else [hwr_input]
+
+        # Flatten all lines across pages while tracking (page_num, 1-based global_line_idx, HWRLine)
+        all_lines: List[Tuple[int, int, HWRLine]] = []
+        global_idx = 1
+        for page_idx, page_res in enumerate(pages, start=1):
+            explicit_p = getattr(page_res, "page_number", None)
+            p_num = page_idx if (len(pages) > 1 and explicit_p in (None, 1)) else (explicit_p or page_idx)
+            for line in page_res.lines:
+                all_lines.append((p_num, global_idx, line))
+                global_idx += 1
+
+        answers: List[SegmentedAnswer] = []
         unknown_sections: List[str] = []
         warnings: List[str] = []
-        
-        current_question: Optional[str] = None
-        current_normalized: Optional[str] = None
-        current_original: Optional[str] = None
-        current_start: int = 1
-        current_lines: List[Tuple[HWRLine, int]] = [] # (line_obj, page)
-        
-        # Helper to finalize and push segments
-        def finalize_active_segment(end_idx: int):
-            nonlocal current_question, current_normalized, current_original, current_start, current_lines
-            if not current_normalized:
-                return
-                
-            # Filter non-empty textual lines to perform clean evaluations
-            non_empty_runs = [l for l, p in current_lines if l.text.strip()]
-            
-            # Compute average confidence
-            if not non_empty_runs:
-                avg_confidence = 0.0
-                answer_text = ""
-                warnings.append(f"EMPTY_ANSWER: No content found for question {current_normalized}")
-            else:
-                confs = [l.confidence for l in non_empty_runs]
-                avg_confidence = calculate_average_confidence(confs) or 0.0
-                # Reconstruct full block text by merging lines
-                answer_text = "\n".join([l.text.strip() for l, p in current_lines if l.text.strip()]).strip()
-                
-            # Compute page ranges
-            if current_lines:
-                page_start = current_lines[0][1]
-                page_end = current_lines[-1][1]
-                line_count = len(current_lines)
-            else:
-                # Fallback to current line index
-                page_start = 1
-                page_end = 1
-                line_count = 0
-                
-            # Empty assessment warning check
-            if not answer_text.strip() and f"EMPTY_ANSWER: No content found for question {current_normalized}" not in warnings:
-                warnings.append(f"EMPTY_ANSWER: No answer for question {current_normalized}")
-                
-            # Punctuation check
-            if answer_text.strip() and re.match(r'^[\s\.,\-\?!;:\(\)\[\]]*$', answer_text):
-                warnings.append(f"PUNCTUATION_ONLY: Answer for question {current_normalized} contains only punctuation")
-                
-            # Confidence warning check
-            if avg_confidence < settings.SEGMENTATION_MIN_CONFIDENCE:
-                warnings.append(f"LOW_CONFIDENCE: Average confidence for {current_normalized} is {avg_confidence:.2f} (below threshold)")
-                
-            # Long content warning check
-            if line_count > settings.SEGMENTATION_LONG_ANSWER_THRESHOLD:
-                warnings.append(f"LONG_ANSWER: Answer for question {current_normalized} has {line_count} lines (exceeds threshold)")
-                
-            # Check for duplicates
-            is_dup = any(a.normalized_question_number == current_normalized for a in answers_list)
-            if_dup = is_dup
-            if is_dup:
-                duplicate_questions.append(current_normalized)
-                warnings.append(f"DUPLICATE_HEADER: Multiple segments found for question {current_normalized}")
-                
-            # Compute source pages unique list
-            source_pages = list(sorted(list(set([p for l, p in current_lines])))) if current_lines else [page_start]
-            confidence_level = classify_confidence(avg_confidence)
+        duplicate_questions: List[str] = []
+        missing_questions: List[str] = []
 
-            # Instantiate SegmentedAnswer
-            segmented = SegmentedAnswer(
-                question_number=current_question,
-                normalized_question_number=current_normalized,
-                original_header=current_original,
-                answer_text=answer_text,
-                confidence=round(avg_confidence, 4),
-                start_line=current_start,
-                end_line=end_idx,
-                metadata=AnswerMetadata(
-                    page_start=page_start,
-                    page_end=page_end,
-                    line_count=line_count
-                ),
-                confidence_level=confidence_level,
-                source_pages=source_pages,
-                status="READY_FOR_EVALUATION"
-            )
-            answers_list.append(segmented)
-            
-            # Reset
-            current_question = None
-            current_normalized = None
-            current_original = None
-            current_lines = []
+        current_match: QuestionMatch | None = None
+        current_lines: List[Tuple[int, int, HWRLine]] = []
+        current_start_idx: int = 1
 
-        overall_counter = 0
-        for line, page_num, line_idx in flat_lines:
-            overall_counter += 1
-            text_cleaned = line.text.strip()
-            
-            # Check if this line is a question header
-            parsed_header = parse_question_number(line.text)
-            
-            if parsed_header:
-                # We found a new boundary! Close the active segment first.
-                if current_normalized:
-                    # Finalize at the line just before this one
-                    finalize_active_segment(overall_counter - 1)
-                    
-                # Standardize matched headers
-                orig, norm = parsed_header
-                
-                # Check for consecutive duplicate headers without intermediate text
-                # We do this by seeing if the new header matches the previous normalization
-                
-                current_question = norm
-                current_normalized = norm
-                current_original = orig
-                current_start = overall_counter
-                current_lines = [] # lines belonging to this answer
+        unclassified_lines: List[str] = []
+
+        for page_num, g_idx, line in all_lines:
+            match = QuestionDetector.detect(line.text)
+            if match:
+                # Save previous question block if active
+                if current_match is not None:
+                    prev_end_idx = current_lines[-1][1] if current_lines else current_start_idx
+                    ans = cls._build_answer(current_match, current_lines, current_start_idx, prev_end_idx)
+                    answers.append(ans)
+
+                # Start new question block
+                current_match = match
+                current_lines = [(page_num, g_idx, line)]
+                current_start_idx = g_idx
             else:
-                if current_normalized:
-                    # Append this line (metadata and original object) to current answer block
-                    current_lines.append((line, page_num))
+                if current_match is not None:
+                    current_lines.append((page_num, g_idx, line))
                 else:
-                    # Text occurs before any valid headers
-                    if text_cleaned:
-                        unknown_sections.append(line.text)
-                        
-        # Finalize the last question segment in the document pool
-        if current_normalized:
-            finalize_active_segment(overall_counter)
-        elif not answers_list and flat_lines:
-            # Preserve page boundaries: if no question header was detected, segment by page
-            pages_present = list(sorted(list(set([p for l, p, idx in flat_lines]))))
-            if len(pages_present) > 1:
-                for p_num in pages_present:
-                    page_lines = [l for l, p, idx in flat_lines if p == p_num and l.text.strip()]
-                    if page_lines:
-                        page_text = "\n".join([l.text.strip() for l in page_lines])
-                        p_confs = [l.confidence for l in page_lines]
-                        p_avg_conf = calculate_average_confidence(p_confs) or 0.95
-                        answers_list.append(SegmentedAnswer(
-                            question_number=str(p_num),
-                            normalized_question_number=f"Q{p_num}",
-                            original_header=f"Q{p_num}",
-                            answer_text=page_text,
-                            confidence=round(p_avg_conf, 4),
-                            start_line=1,
-                            end_line=len(page_lines),
-                            metadata=AnswerMetadata(
-                                page_start=p_num,
-                                page_end=p_num,
-                                line_count=len(page_lines)
-                            ),
-                            confidence_level=classify_confidence(p_avg_conf),
-                            source_pages=[p_num],
-                            status="READY_FOR_EVALUATION"
-                        ))
-            else:
-                non_empty_lines = [l for l, p, idx in flat_lines if l.text.strip()]
-                if non_empty_lines:
-                    all_text = "\n".join([l.text.strip() for l in non_empty_lines])
-                    confs = [l.confidence for l in non_empty_lines]
-                    avg_conf = calculate_average_confidence(confs) or 0.95
-                    answers_list.append(SegmentedAnswer(
-                        question_number="1",
-                        normalized_question_number="Q1",
-                        original_header="Q1",
-                        answer_text=all_text,
-                        confidence=round(avg_conf, 4),
-                        start_line=1,
-                        end_line=len(flat_lines),
-                        metadata=AnswerMetadata(
-                            page_start=1,
-                            page_end=1,
-                            line_count=len(flat_lines)
-                        ),
-                        confidence_level=classify_confidence(avg_conf),
-                        source_pages=[1],
-                        status="READY_FOR_EVALUATION"
-                    ))
-            
-        # 3. Check for excess unknown lines
-        if len(unknown_sections) > settings.SEGMENTATION_MAX_UNKNOWN_LINES:
-            warnings.append(
-                f"UNKNOWN_HEADER: Text found before first valid question header exceeds {settings.SEGMENTATION_MAX_UNKNOWN_LINES} lines"
-            )
-            
-        # 4. Check for sequence jumps
-        if settings.SEGMENTATION_VALIDATE_ORDER:
-            prev_num = None
-            for ans in answers_list:
-                num = cls.extract_numeric_part(ans.normalized_question_number)
-                if num is not None:
-                    if prev_num is not None and num > prev_num + 1:
-                        warnings.append(f"NUMBER_SEQUENCE_JUMP: Sequence jumped from Q{prev_num} to {ans.normalized_question_number}")
-                    prev_num = num
+                    if line.text.strip():
+                        unclassified_lines.append(line.text.strip())
 
-        # 5. Check for missing elements (inferring skipped numbers from 1 to max found)
-        all_nums = []
-        for ans in answers_list:
-            num = cls.extract_numeric_part(ans.normalized_question_number)
-            if num is not None:
-                all_nums.append(num)
-        if all_nums:
-            max_num = max(all_nums)
-            missing = [f"Q{n}" for n in range(1, max_num) if n not in all_nums]
-        else:
-            missing = []
-            
-        duration = time.time() - start_exec
-        logger.info(
-            "Answer segmentation completed in %.4fs. Segment count: %d, Warnings Count: %d",
-            duration, len(answers_list), len(warnings)
-        )
-        
+        # Flush final question block
+        if current_match is not None:
+            last_end_idx = current_lines[-1][1] if current_lines else current_start_idx
+            ans = cls._build_answer(current_match, current_lines, current_start_idx, last_end_idx)
+            answers.append(ans)
+
+        # Fallback: If no question headers were detected on the entire sheet, treat all text as Q1
+        if not answers and unclassified_lines:
+            fallback_match = QuestionMatch(
+                question_number="1",
+                normalized_question_number="Q1",
+                original_header="Q1 (Auto-segmented)",
+                trailing_text="",
+                priority=99
+            )
+            ans = cls._build_answer(
+                fallback_match,
+                all_lines,
+                1,
+                len(all_lines),
+                include_first_line=True,
+            )
+            answers.append(ans)
+            warnings.append("NO_HEADERS_DETECTED: Treated entire document as Q1.")
+            unclassified_lines = []
+
+        # Handle unclassified lines before first question header
+        if unclassified_lines:
+            unknown_sections.extend(unclassified_lines)
+            max_unclassified = getattr(settings, "SEGMENTATION_MAX_UNCLASSIFIED_LINES", 5)
+            if len(unclassified_lines) > max_unclassified:
+                warnings.append(
+                    f"UNKNOWN_HEADER: {len(unclassified_lines)} lines appeared before the first recognized question header."
+                )
+
+        # Post-segmentation validations (duplicates, empty answers, low confidence, sequence jumps)
+        seen_normalized = set()
+        prev_numeric_q: int | None = None
+
+        for ans in answers:
+            norm_q = ans.normalized_question_number
+
+            # 1. Check Duplicate Question Headers
+            if norm_q in seen_normalized:
+                if norm_q not in duplicate_questions:
+                    duplicate_questions.append(norm_q)
+                warnings.append(f"DUPLICATE_HEADER: Question {norm_q} appears multiple times.")
+            seen_normalized.add(norm_q)
+
+            # 2. Check Empty Answer
+            if not ans.answer_text.strip():
+                warnings.append(f"EMPTY_ANSWER: Question {norm_q} has no answer body text.")
+
+            # 3. Check Low Confidence
+            min_conf = getattr(settings, "SEGMENTATION_MIN_CONFIDENCE", 0.50)
+            if ans.answer_text.strip() and ans.confidence < min_conf:
+                warnings.append(
+                    f"LOW_CONFIDENCE: Question {norm_q} has low OCR confidence ({ans.confidence:.2f} < {min_conf})."
+                )
+
+            # 4. Check Sequence Jump for standard numeric questions (e.g. Q1 -> Q5)
+            if norm_q.startswith("Q"):
+                num_part = ""
+                for ch in norm_q[1:]:
+                    if ch.isdigit():
+                        num_part += ch
+                    else:
+                        break
+                if num_part.isdigit():
+                    curr_num = int(num_part)
+                    if prev_numeric_q is not None and curr_num > prev_numeric_q + 1:
+                        for missing_n in range(prev_numeric_q + 1, curr_num):
+                            missing_tag = f"Q{missing_n}"
+                            if missing_tag not in missing_questions:
+                                missing_questions.append(missing_tag)
+                        warnings.append(
+                            f"NUMBER_SEQUENCE_JUMP: Jumped from Q{prev_numeric_q} to Q{curr_num}."
+                        )
+                    prev_numeric_q = curr_num
+
+        elapsed = round(time.time() - start_time, 4)
+
         return SegmentationResult(
-            answers=answers_list,
-            duplicate_questions=list(set(duplicate_questions)),
-            missing_questions=missing,
+            answers=answers,
+            duplicate_questions=duplicate_questions,
+            missing_questions=missing_questions,
             unknown_sections=unknown_sections,
             warnings=warnings,
-            execution_time=round(duration, 4)
+            execution_time=elapsed
         )

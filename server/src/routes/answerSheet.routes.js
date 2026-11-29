@@ -55,11 +55,20 @@ router
 
 router
   .route("/:id/retry")
-  .post(authorize(ROLES.FACULTY, ROLES.ADMIN), answerSheetController.retryAnswerSheet);
+  .post(authorize(ROLES.STUDENT, ROLES.FACULTY, ROLES.ADMIN), answerSheetController.retryAnswerSheet);
+
+router
+  .route("/:id/ocr-correction")
+  .patch(authorize(ROLES.FACULTY, ROLES.ADMIN), answerSheetController.updateAnswerOcrCorrection)
+  .put(authorize(ROLES.FACULTY, ROLES.ADMIN), answerSheetController.updateAnswerOcrCorrection);
 
 router
   .route("/:id/digital")
   .get(authorize(ROLES.STUDENT, ROLES.FACULTY, ROLES.ADMIN), answerSheetController.getDigitalAnswers);
+
+router
+  .route("/:id/pages/:pageNumber")
+  .get(authorize(ROLES.STUDENT, ROLES.FACULTY, ROLES.ADMIN), answerSheetController.getAnswerSheetPage);
 
 router
   .route("/:id")

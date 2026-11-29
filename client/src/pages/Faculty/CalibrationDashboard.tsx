@@ -10,8 +10,11 @@ import {
 } from '../../services/calibration.service';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import EmptyState from '../../components/ui/EmptyState';
+import { useNotifications } from '../../context/NotificationContext';
+import { getErrorMessage } from '../../utils/fileDownload';
 
 export const CalibrationDashboard: React.FC = () => {
+  const { addToast } = useNotifications();
   const [activeTab, setActiveTab] = useState<'overview' | 'questions' | 'confidence' | 'dataset'>('overview');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -64,7 +67,7 @@ export const CalibrationDashboard: React.FC = () => {
       setInsightsData(insRes);
     } catch (err: any) {
       console.error('Failed to load calibration analytics:', err);
-      setError(err.response?.data?.message || err.message || 'Failed to load calibration analytics.');
+      setError(getErrorMessage(err, 'Failed to load calibration analytics.'));
     } finally {
       setLoading(false);
     }
@@ -96,8 +99,14 @@ export const CalibrationDashboard: React.FC = () => {
       if (selectedRecord && selectedRecord._id === item._id) {
         setSelectedRecord({ ...selectedRecord, approvedForLearning: updated.approvedForLearning });
       }
+      addToast(
+        updated.approvedForLearning
+          ? 'Feedback record approved for calibration dataset.'
+          : 'Feedback record removed from calibration dataset.',
+        'success'
+      );
     } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to update approval status.');
+      addToast(getErrorMessage(err, 'Failed to update approval status.'), 'error');
     } finally {
       setUpdatingId(null);
     }

@@ -20,8 +20,11 @@ export const StudentLayout: React.FC = () => {
     if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) {
       return url;
     }
-    const host = import.meta.env.VITE_API_URL ? import.meta.env.VITE_API_URL.replace('/api', '') : 'http://localhost:5000';
-    return `${host}${url}`;
+    const apiBase = import.meta.env.VITE_API_URL;
+    if (apiBase && apiBase.startsWith('http')) {
+      return `${apiBase.replace('/api', '')}${url}`;
+    }
+    return url;
   };
 
   const menuItems = [
@@ -32,6 +35,16 @@ export const StudentLayout: React.FC = () => {
     { name: 'Performance Analytics', path: '/student/analytics', icon: 'bar_chart' },
     { name: 'Settings', path: '/student/settings', icon: 'settings' }
   ];
+
+  const isMenuActive = (itemPath: string) => {
+    if (itemPath === '/student') {
+      return location.pathname === '/student';
+    }
+    if (itemPath === '/student/results' && location.pathname.startsWith('/student/evaluations')) {
+      return true;
+    }
+    return location.pathname === itemPath || location.pathname.startsWith(`${itemPath}/`);
+  };
 
   return (
     <div className={`min-h-screen bg-background text-on-surface font-body-md flex ${theme === 'dark' ? 'dark' : ''}`}>
@@ -44,7 +57,7 @@ export const StudentLayout: React.FC = () => {
         
         <nav className="flex-grow px-4 space-y-1.5 overflow-y-auto custom-scrollbar">
           {menuItems.map((item) => {
-            const isActive = location.pathname === item.path;
+            const isActive = isMenuActive(item.path);
             return (
               <Link
                 key={item.name}
@@ -66,11 +79,11 @@ export const StudentLayout: React.FC = () => {
           {/* User Profile Card */}
           <div className="flex items-center gap-3 p-2 bg-background dark:bg-surface-container-low rounded-xl">
             <div className="w-9 h-9 rounded-full bg-primary-light/50 flex items-center justify-center font-bold text-primary select-none overflow-hidden">
-              {user?.profilePhoto || user?.avatar ? <img src={getFullPhotoUrl(user.profilePhoto || user.avatar)} className="object-cover w-full h-full" /> : user?.name.charAt(0)}
+              {user?.profilePhoto || user?.avatar ? <img src={getFullPhotoUrl(user.profilePhoto || user.avatar)} className="object-cover w-full h-full" alt={user?.name || 'Student'} /> : (user?.name || 'S').charAt(0).toUpperCase()}
             </div>
             <div className="truncate flex-grow text-left">
-              <p className="text-xs font-bold text-on-surface truncate">{user?.name}</p>
-              <p className="text-[10px] text-outline truncate">{user?.email}</p>
+              <p className="text-xs font-bold text-on-surface truncate">{user?.name || 'Student'}</p>
+              <p className="text-[10px] text-outline truncate">{user?.email || ''}</p>
             </div>
           </div>
           <button 
