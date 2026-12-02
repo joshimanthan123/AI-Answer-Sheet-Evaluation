@@ -14,13 +14,14 @@ if (BASE_DIR.parent / ".env").exists():
 # Auto-detect AWS credentials from .env and textract credential file if present
 def _load_textract_file(overwrite: bool = False) -> None:
     for candidate in [
-        BASE_DIR / ".env",
-        BASE_DIR.parent / ".env",
         BASE_DIR / "textract",
         BASE_DIR.parent / "textract",
+        BASE_DIR / ".env",
+        BASE_DIR.parent / ".env",
     ]:
         if candidate.exists() and candidate.is_file():
             try:
+                is_textract_file = candidate.name == "textract"
                 for line in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
                     line = line.strip()
                     if not line or line.startswith("#") or "=" not in line:
@@ -35,7 +36,7 @@ def _load_textract_file(overwrite: bool = False) -> None:
                         "AWS_REGION",
                         "AWS_DEFAULT_REGION",
                     ):
-                        if norm_v and (overwrite or not os.environ.get(norm_k)):
+                        if norm_v and (overwrite or is_textract_file or not os.environ.get(norm_k)):
                             os.environ[norm_k] = norm_v
             except Exception:
                 pass
@@ -53,9 +54,9 @@ class Settings(BaseModel):
         from environment and credential files without hardcoding or logging secret values.
         """
         _load_textract_file(overwrite=True)
-        self.AWS_ACCESS_KEY_ID = (os.getenv("AWS_ACCESS_KEY_ID") or "").strip() or None
-        self.AWS_SECRET_ACCESS_KEY = (os.getenv("AWS_SECRET_ACCESS_KEY") or "").strip() or None
-        self.AWS_SESSION_TOKEN = (os.getenv("AWS_SESSION_TOKEN") or "").strip() or None
+        self.AWS_ACCESS_KEY_ID = (os.getenv("AWS_ACCESS_KEY_ID") or os.getenv("aws_access_key_id") or "").strip() or None
+        self.AWS_SECRET_ACCESS_KEY = (os.getenv("AWS_SECRET_ACCESS_KEY") or os.getenv("aws_secret_access_key") or "").strip() or None
+        self.AWS_SESSION_TOKEN = (os.getenv("AWS_SESSION_TOKEN") or os.getenv("aws_session_token") or "").strip() or None
         self.AWS_REGION = (
             os.getenv("AWS_REGION")
             or os.getenv("AWS_DEFAULT_REGION")
@@ -97,9 +98,9 @@ class Settings(BaseModel):
 
     # Amazon Textract Handwriting Recognition Settings
     AWS_REGION: str = os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", "us-east-1"))
-    AWS_ACCESS_KEY_ID: str | None = os.getenv("AWS_ACCESS_KEY_ID", None)
-    AWS_SECRET_ACCESS_KEY: str | None = os.getenv("AWS_SECRET_ACCESS_KEY", None)
-    AWS_SESSION_TOKEN: str | None = os.getenv("AWS_SESSION_TOKEN", None)
+    AWS_ACCESS_KEY_ID: str | None = os.getenv("AWS_ACCESS_KEY_ID", os.getenv("aws_access_key_id", None))
+    AWS_SECRET_ACCESS_KEY: str | None = os.getenv("AWS_SECRET_ACCESS_KEY", os.getenv("aws_secret_access_key", None))
+    AWS_SESSION_TOKEN: str | None = os.getenv("AWS_SESSION_TOKEN", os.getenv("aws_session_token", None))
 
     # AI Evaluation Settings
     LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "mock")

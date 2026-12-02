@@ -10,6 +10,10 @@ import gradingService from "./ai/grading.service.js";
 import evaluationPipelineService from "./ai/evaluationPipeline.service.js";
 import logger from "../utils/logger.js";
 import { recordOverrideFeedback } from "./feedback.service.js";
+import {
+  getFacultyAccessibleExamAndSubjectIds,
+  isFacultyAuthorizedForAnswerSheet,
+} from "../utils/facultyAccess.js";
 
 /**
  * Validates whether the faculty member owns the exam associated with the answer sheet.
@@ -37,17 +41,9 @@ export const validateAccess = async (answerSheet, userId) => {
     return exam; // Admins have global permission
   }
 
-  if (user.role === "faculty") {
-    if (exam.createdBy && exam.createdBy.toString() === userId.toString()) {
-      return exam;
-    }
-    if (exam.subject && mongoose.models.Subject) {
-      const Subject = mongoose.model("Subject");
-      const ownedSubject = await Subject.findOne({ _id: exam.subject, faculty: userId, isDeleted: false }).select("_id");
-      if (ownedSubject) {
-        return exam;
-      }
-    }
+  const isAuth = await isFacultyAuthorizedForAnswerSheet(answerSheet, userId);
+  if (isAuth) {
+    return exam;
   }
 
   throw new ApiError(STATUS_CODES.FORBIDDEN, "Faculty member is not authorized to review this answer sheet.");
@@ -67,19 +63,9 @@ export const getReviewQueue = async (filters = {}, userId) => {
 
   const mongoQuery = { isDeleted: false };
 
-  // Authorization check on exam ownership (createdBy or subject faculty)
+  // Authorization check on exam ownership (createdBy, subject faculty, department, or assigned facultyId)
   if (user.role !== "admin") {
-    let subjectIds = [];
-    if (mongoose.models.Subject) {
-      const Subject = mongoose.model("Subject");
-      const facultySubjects = await Subject.find({ faculty: userId, isDeleted: false }).select("_id");
-      subjectIds = facultySubjects.map((s) => s._id);
-    }
-    const exams = await Exam.find({
-      $or: [{ createdBy: userId }, { subject: { $in: subjectIds } }],
-      isDeleted: false,
-    }).select("_id");
-    const examIds = exams.map((e) => e._id);
+    const { examIds } = await getFacultyAccessibleExamAndSubjectIds(userId);
     mongoQuery.exam = { $in: examIds };
   }
 
@@ -158,7 +144,7 @@ export const getReviewQueue = async (filters = {}, userId) => {
     answerSheet: { $in: sheetIds },
     isDeleted: false,
   })
-    .select("answerSheet questions evaluationStatus totalAwardedMarks totalMaximumMarks percentage confidenceScore")
+    .select("answerSheet questions evaluationStatus obtainedMarks totalMarks totalAwardedMarks totalMaximumMarks percentage confidenceScore")
     .lean();
 
   const evalMap = new Map();
@@ -228,8 +214,8 @@ export const getReviewQueue = async (filters = {}, userId) => {
       reviewStatus: as.reviewStatus,
       errorMessage: as.errorMessage || as.evaluationError || "",
       evaluationCurrentStep: as.evaluationCurrentStep || "",
-      totalAwardedMarks: as.evaluationSummary?.totalAwardedMarks ?? evaluation?.totalAwardedMarks ?? 0,
-      totalMaximumMarks: as.evaluationSummary?.totalMaximumMarks ?? evaluation?.totalMaximumMarks ?? as.exam?.totalMarks ?? 0,
+      totalAwardedMarks: as.evaluationSummary?.totalAwardedMarks ?? evaluation?.obtainedMarks ?? evaluation?.totalAwardedMarks ?? 0,
+      totalMaximumMarks: as.evaluationSummary?.totalMaximumMarks ?? evaluation?.totalMarks ?? evaluation?.totalMaximumMarks ?? as.exam?.totalMarks ?? 0,
       percentage: as.evaluationSummary?.percentage ?? evaluation?.percentage ?? 0,
       averageConfidence: avgConfidence,
       lowConfidenceWarningCount,

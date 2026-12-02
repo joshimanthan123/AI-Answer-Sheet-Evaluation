@@ -120,3 +120,6 @@ class MockLLMProvider(ILLMProvider):
             model="mock-model",
             message="Mock LLM provider is online and healthy.",
         )
+
+
+MockHWRProvider = MockProvider

@@ -196,11 +196,11 @@ export const getFacultyDashboard = async (facultyId, options = {}) => {
   const todayEnd = new Date();
   todayEnd.setHours(23, 59, 59, 999);
 
-  // 1. Subjects owned by this faculty
-  const facultySubjects = await Subject.find({ faculty: facultyId, isDeleted: false });
-  const allSubjectIds = facultySubjects.map((s) => s._id);
+  // 1. Subjects and exams accessible to this faculty (direct + department)
+  const { getFacultyAccessibleExamAndSubjectIds } = await import("../utils/facultyAccess.js");
+  const { subjectIds: allSubjectIds, examIds: allExamIds } = await getFacultyAccessibleExamAndSubjectIds(facultyId);
 
-  // Optional subject filter scoped to faculty's own subjects
+  // Optional subject filter scoped to accessible subjects
   const filteredSubjectIds =
     subjectId && allSubjectIds.some((id) => id.toString() === String(subjectId))
       ? [allSubjectIds.find((id) => id.toString() === String(subjectId))]
@@ -210,11 +210,11 @@ export const getFacultyDashboard = async (facultyId, options = {}) => {
   const examQuery = subjectId
     ? {
         subject: subjectId,
-        $or: [{ createdBy: facultyId }, { subject: { $in: allSubjectIds } }],
+        $or: [{ createdBy: facultyId }, { subject: { $in: allSubjectIds } }, { _id: { $in: allExamIds } }],
         isDeleted: false,
       }
     : {
-        $or: [{ createdBy: facultyId }, { subject: { $in: filteredSubjectIds } }],
+        $or: [{ createdBy: facultyId }, { subject: { $in: filteredSubjectIds } }, { _id: { $in: allExamIds } }],
         isDeleted: false,
       };
 

@@ -141,14 +141,21 @@ export const getExamById = async (id, userId, userRole) => {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Exam not found");
   }
 
-  // Verify ownership if faculty
-  const createdByUserId = exam.createdBy && (exam.createdBy._id || exam.createdBy);
-  if (
-    userRole === ROLES.FACULTY &&
-    createdByUserId &&
-    createdByUserId.toString() !== userId.toString()
-  ) {
-    throw new ApiError(STATUS_CODES.FORBIDDEN, "Access denied. You do not own this exam.");
+  // Verify ownership or department access if faculty
+  if (userRole === ROLES.FACULTY) {
+    const { isFacultyAuthorizedForExam } = await import("../utils/facultyAccess.js");
+    const isAuth = await isFacultyAuthorizedForExam(exam, userId);
+    if (!isAuth) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "Access denied. You do not own this exam.");
+    }
+  }
+
+  // Prevent students from accessing draft/unpublished exams
+  if (userRole === ROLES.STUDENT) {
+    const isExamPublished = exam.isPublished || ["Published", "Active", "Completed"].includes(exam.examStatus);
+    if (!isExamPublished) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "Access denied. This exam has not been published yet.");
+    }
   }
 
   return exam;
@@ -167,11 +174,14 @@ export const getAllExams = async (query = {}, userId, userRole) => {
 
   const mongoQuery = { isDeleted: { $ne: true } };
 
-  // Faculty sees exams they created or exams linked to their assigned subjects
+  // Faculty sees exams they created or exams linked to their assigned subjects/department
   if (userRole === ROLES.FACULTY) {
-    const facultySubjects = await Subject.find({ faculty: userId, isDeleted: false }).select("_id");
-    const facultySubjectIds = facultySubjects.map((s) => s._id);
-    mongoQuery.$or = [{ createdBy: userId }, { subject: { $in: facultySubjectIds } }];
+    const { getFacultyAccessibleExamAndSubjectIds } = await import("../utils/facultyAccess.js");
+    const { examIds, subjectIds } = await getFacultyAccessibleExamAndSubjectIds(userId);
+    mongoQuery.$or = [{ createdBy: userId }, { _id: { $in: examIds } }, { subject: { $in: subjectIds } }];
+  } else if (userRole === ROLES.STUDENT) {
+    mongoQuery.isPublished = true;
+    mongoQuery.examStatus = { $in: ["Published", "Active", "Completed"] };
   }
 
   if (search && typeof search === "string") {

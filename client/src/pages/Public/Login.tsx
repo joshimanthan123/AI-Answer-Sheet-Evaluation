@@ -34,8 +34,9 @@ export const Login: React.FC = () => {
       addToast(`Logged in successfully as ${user.name}`, 'success');
       navigate(`/${user.role}`);
     } catch (err: any) {
-      setError(err?.message || 'Login details are incorrect.');
-      addToast('Credentials unauthorized', 'error');
+      const errMsg = typeof err === 'string' ? err : err?.message || err?.error || 'Login details are incorrect.';
+      setError(errMsg);
+      addToast(errMsg, 'error');
     } finally {
       setLoading(false);
     }

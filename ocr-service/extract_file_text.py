@@ -88,7 +88,7 @@ def _load_aws_credentials_from_env_or_files() -> Dict[str, str]:
                 if "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                k = k.strip()
+                k = k.strip().upper()
                 v = v.strip().strip('"').strip("'")
                 mapped = key_map.get(k)
                 if mapped and v and not creds[mapped]:
@@ -670,7 +670,35 @@ def extract_text(file_path: str) -> dict:
                                 use_hybrid=False,
                             )
                         except Exception:
-                            raise primary_err
+                            # Tertiary provider fallback: EasyOCR
+                            try:
+                                hwr_res = HandwritingRecognitionService.recognize_handwriting(
+                                    prep_res.processed,
+                                    page_num=p_num,
+                                    provider_override="easyocr",
+                                    use_hybrid=False,
+                                )
+                            except Exception:
+                                if native_lines:
+                                    from app.schemas.ocr import HWRResponse
+                                    native_text = "\n".join(l.text for l in native_lines if getattr(l, "text", "").strip())
+                                    native_words = [w for l in native_lines for w in getattr(l, "words", [])]
+                                    native_bboxes = [l.boundingBox for l in native_lines if getattr(l, "boundingBox", None)]
+                                    hwr_res = HWRResponse(
+                                        text=native_text,
+                                        raw_text=native_text,
+                                        original_ocr_text=native_text,
+                                        processed_text=native_text,
+                                        suggested_corrected_text=native_text,
+                                        confidence=0.98,
+                                        provider="pymupdf_native",
+                                        lines=native_lines,
+                                        word_confidence=native_words,
+                                        bounding_boxes=native_bboxes,
+                                    )
+                                    active_provider = "pymupdf_native"
+                                else:
+                                    raise primary_err
 
                     active_provider = hwr_res.provider or configured_provider
                     if native_lines:

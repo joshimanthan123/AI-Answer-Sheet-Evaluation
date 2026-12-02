@@ -1,17 +1,34 @@
 import fs from "fs";
 import AnswerSheet from "../models/AnswerSheet.js";
 import Exam from "../models/Exam.js";
+import User from "../models/User.js";
 import ApiError from "../utils/ApiError.js";
 import { STATUS_CODES } from "../constants/statusCodes.js";
 import evaluationPipelineService from "./ai/evaluationPipeline.service.js";
 import { processAnswerSheetBackground } from "./answerSheet.service.js";
+import { getStudentEligibleSubjectIds } from "./studentExam.service.js";
 import logger from "../utils/logger.js";
 
 export class AnswerSheetUploadService {
   async uploadAnswerSheet(examId, file, userId) {
+    const student = await User.findById(userId).lean();
+    if (!student) {
+      throw new ApiError(STATUS_CODES.NOT_FOUND, "Student not found");
+    }
+
     const exam = await Exam.findOne({ _id: examId, isDeleted: false });
     if (!exam) {
       throw new ApiError(STATUS_CODES.NOT_FOUND, "Exam details not found");
+    }
+
+    const isExamPublished = exam.isPublished || ["Published", "Active", "Completed"].includes(exam.examStatus);
+    if (!isExamPublished) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "This exam has not been published yet");
+    }
+
+    const eligibleSubjectIds = await getStudentEligibleSubjectIds(student);
+    if (!eligibleSubjectIds.includes(exam.subject.toString())) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "You are not eligible to access or submit to this exam");
     }
 
     const existingSheets = await AnswerSheet.find({
@@ -19,6 +36,18 @@ export class AnswerSheetUploadService {
       exam: examId,
       isDeleted: false,
     });
+
+    const isAlreadyFinalized = existingSheets.some(
+      (s) =>
+        ["Published", "Faculty Review"].includes(s.submissionStatus) ||
+        s.resultPublication?.status === "RESULT_PUBLISHED"
+    );
+    if (isAlreadyFinalized) {
+      throw new ApiError(
+        STATUS_CODES.FORBIDDEN,
+        "You have already submitted this exam and it is currently finalized or under faculty review."
+      );
+    }
 
     const attemptNo = existingSheets.length + 1;
 

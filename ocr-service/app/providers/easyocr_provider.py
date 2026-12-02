@@ -14,6 +14,9 @@ class EasyOCRProviderError(Exception):
     """Custom exception raised for errors within EasyOCR provider."""
     pass
 
+import os
+from pathlib import Path
+
 _easyocr_reader = None
 
 def _get_easyocr_reader():
@@ -22,7 +25,9 @@ def _get_easyocr_reader():
         try:
             import easyocr
             logger.info("Initializing EasyOCR reader for English (en)...")
-            _easyocr_reader = easyocr.Reader(['en'], gpu=False)
+            model_dir = str(Path(__file__).resolve().parent.parent.parent / ".easyocr_models")
+            os.makedirs(model_dir, exist_ok=True)
+            _easyocr_reader = easyocr.Reader(['en'], gpu=False, model_storage_directory=model_dir, user_network_directory=model_dir)
         except Exception as e:
             logger.error("Failed to initialize EasyOCR: %s", str(e), exc_info=True)
             raise EasyOCRProviderError(f"Failed to initialize EasyOCR reader: {str(e)}") from e

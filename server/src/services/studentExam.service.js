@@ -331,6 +331,11 @@ export const getStudentExamById = async (studentId, examId) => {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Exam not found");
   }
 
+  const isExamPublished = exam.isPublished || ["Published", "Active", "Completed"].includes(exam.examStatus);
+  if (!isExamPublished) {
+    throw new ApiError(STATUS_CODES.FORBIDDEN, "This exam has not been published yet");
+  }
+
   // Check eligibility
   const eligibleSubjectIds = await getStudentEligibleSubjectIds(student);
   const isEligible = eligibleSubjectIds.includes(exam.subject._id.toString());
@@ -428,6 +433,11 @@ export const getStudentExamWorkspace = async (studentId, examId) => {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Exam not found");
   }
 
+  const isExamPublished = exam.isPublished || ["Published", "Active", "Completed"].includes(exam.examStatus);
+  if (!isExamPublished) {
+    throw new ApiError(STATUS_CODES.FORBIDDEN, "This exam has not been published yet");
+  }
+
   // Verify subject/course eligibility
   const eligibleSubjectIds = await getStudentEligibleSubjectIds(student);
   const isEligible = eligibleSubjectIds.includes(exam.subject._id.toString());
@@ -508,6 +518,11 @@ export const startStudentExam = async (studentId, examId) => {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Exam not found");
   }
 
+  const isExamPublished = exam.isPublished || ["Published", "Active", "Completed"].includes(exam.examStatus);
+  if (!isExamPublished) {
+    throw new ApiError(STATUS_CODES.FORBIDDEN, "This exam has not been published yet");
+  }
+
   // Check eligibility
   const eligibleSubjectIds = await getStudentEligibleSubjectIds(student);
   const isEligible = eligibleSubjectIds.includes(exam.subject._id.toString());
@@ -545,10 +560,12 @@ export const startStudentExam = async (studentId, examId) => {
   if (!submission) {
     // Start new draft submission (autonomously ensure idempotency)
     try {
+      const examFacultyId = exam.createdBy || (exam.subject && exam.subject.faculty) || null;
       submission = await AnswerSheet.create({
         student: studentId,
         subject: exam.subject._id,
         exam: examId,
+        facultyId: examFacultyId,
         submissionStatus: "Started",
         submissionType: "DIGITAL",
         attemptNo: 1,
@@ -593,7 +610,16 @@ export const startStudentExam = async (studentId, examId) => {
 
 // Autosave answers to the database
 export const autosaveStudentExamAnswer = async (studentId, examId, payload) => {
-  const { questionId, handwrittenData, recognizedText, originalImageReference, sourceImageReference } = payload;
+  const {
+    questionId,
+    handwrittenData,
+    recognizedText,
+    text,
+    answerText,
+    answer_text,
+    originalImageReference,
+    sourceImageReference
+  } = payload;
   if (!questionId) {
     throw new ApiError(STATUS_CODES.BAD_REQUEST, "questionId is required");
   }
@@ -606,6 +632,11 @@ export const autosaveStudentExamAnswer = async (studentId, examId, payload) => {
   const exam = await Exam.findOne({ _id: examId, isDeleted: false }).lean();
   if (!exam) {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Exam not found");
+  }
+
+  const isExamPublished = exam.isPublished || ["Published", "Active", "Completed"].includes(exam.examStatus);
+  if (!isExamPublished) {
+    throw new ApiError(STATUS_CODES.FORBIDDEN, "This exam has not been published yet");
   }
 
   // Check eligibility
@@ -642,7 +673,8 @@ export const autosaveStudentExamAnswer = async (studentId, examId, payload) => {
     throw new ApiError(STATUS_CODES.FORBIDDEN, "Exam is closed or already submitted");
   }
 
-  const normalizedHandwritten = typeof handwrittenData === "string" ? handwrittenData : JSON.stringify(handwrittenData);
+  const normalizedHandwritten = typeof handwrittenData === "string" ? handwrittenData : JSON.stringify(handwrittenData || {});
+  const incomingTypedText = (recognizedText || text || answerText || answer_text || "").trim();
   const imgRef = originalImageReference || sourceImageReference || "";
 
   // Locate index in answers array
@@ -652,8 +684,10 @@ export const autosaveStudentExamAnswer = async (studentId, examId, payload) => {
 
   if (existingAnswerIndex !== -1) {
     submission.answers[existingAnswerIndex].handwrittenData = normalizedHandwritten;
-    if (recognizedText) {
-      submission.answers[existingAnswerIndex].recognizedText = recognizedText;
+    if (incomingTypedText) {
+      submission.answers[existingAnswerIndex].recognizedText = incomingTypedText;
+      submission.answers[existingAnswerIndex].originalOcrText = incomingTypedText;
+      submission.answers[existingAnswerIndex].suggestedCorrectedText = incomingTypedText;
     }
     if (imgRef) {
       submission.answers[existingAnswerIndex].sourceImageReference = imgRef;
@@ -663,7 +697,9 @@ export const autosaveStudentExamAnswer = async (studentId, examId, payload) => {
     submission.answers.push({
       questionId: mongoose.Types.ObjectId.isValid(questionId) ? new mongoose.Types.ObjectId(questionId) : questionId,
       handwrittenData: normalizedHandwritten,
-      recognizedText: recognizedText || "",
+      recognizedText: incomingTypedText,
+      originalOcrText: incomingTypedText,
+      suggestedCorrectedText: incomingTypedText,
       sourceImageReference: imgRef,
       submissionTime: new Date(),
     });
@@ -698,6 +734,11 @@ export const submitStudentExam = async (studentId, examId, submitPayload = {}) =
 
   if (!exam) {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Exam not found");
+  }
+
+  const isExamPublished = exam.isPublished || ["Published", "Active", "Completed"].includes(exam.examStatus);
+  if (!isExamPublished) {
+    throw new ApiError(STATUS_CODES.FORBIDDEN, "This exam has not been published yet");
   }
 
   // 1. Verify eligibility
@@ -750,6 +791,13 @@ export const submitStudentExam = async (studentId, examId, submitPayload = {}) =
         typeof incomingAns.handwrittenData === "string"
           ? incomingAns.handwrittenData
           : JSON.stringify(incomingAns.handwrittenData || {});
+      const incomingTypedText = (
+        incomingAns.recognizedText ||
+        incomingAns.text ||
+        incomingAns.answerText ||
+        incomingAns.answer_text ||
+        ""
+      ).trim();
       const imgRef = incomingAns.originalImageReference || incomingAns.sourceImageReference || "";
       const existingIdx = submission.answers.findIndex(
         (a) => a.questionId.toString() === incomingAns.questionId.toString()
@@ -757,6 +805,11 @@ export const submitStudentExam = async (studentId, examId, submitPayload = {}) =
       if (existingIdx !== -1) {
         if (incomingAns.handwrittenData) {
           submission.answers[existingIdx].handwrittenData = normalizedHandwritten;
+        }
+        if (incomingTypedText) {
+          submission.answers[existingIdx].recognizedText = incomingTypedText;
+          submission.answers[existingIdx].originalOcrText = incomingTypedText;
+          submission.answers[existingIdx].suggestedCorrectedText = incomingTypedText;
         }
         if (imgRef) {
           submission.answers[existingIdx].sourceImageReference = imgRef;
@@ -768,7 +821,9 @@ export const submitStudentExam = async (studentId, examId, submitPayload = {}) =
             ? new mongoose.Types.ObjectId(incomingAns.questionId)
             : incomingAns.questionId,
           handwrittenData: normalizedHandwritten,
-          recognizedText: incomingAns.recognizedText || "",
+          recognizedText: incomingTypedText,
+          originalOcrText: incomingTypedText,
+          suggestedCorrectedText: incomingTypedText,
           sourceImageReference: imgRef,
           submissionTime: new Date(),
         });
@@ -798,6 +853,7 @@ export const submitStudentExam = async (studentId, examId, submitPayload = {}) =
         processingStatus: "processing",
         ocrStatus: "processing",
         ocrProvider: defaultProvider,
+        facultyId: submission.facultyId || exam.createdBy || (exam.subject && exam.subject.faculty) || null,
         uploadedFileName: submission.uploadedFileName || `Digital_Exam_${exam.title || examId}.json`,
       }
     },
@@ -1243,6 +1299,9 @@ export const processDigitalExamHWRBackground = async (sheetId, studentId, userId
     if (firstImageRef) {
       answerSheet.originalImageReference = firstImageRef;
       answerSheet.documentReference = firstImageRef;
+    }
+    if (!answerSheet.facultyId && exam) {
+      answerSheet.facultyId = exam.createdBy || (exam.subject && exam.subject.faculty) || null;
     }
     answerSheet.processingStatus = "completed";
     answerSheet.ocrStatus = "completed";

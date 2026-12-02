@@ -31,16 +31,9 @@ export const getFacultySubmissions = asyncHandler(async (req, res) => {
   const mongoQuery = { isDeleted: false };
 
   if (req.user.role === "faculty") {
-    const Exam = (await import("../models/Exam.js")).default;
-    const Subject = (await import("../models/Subject.js")).default;
-    const facultySubjects = await Subject.find({ faculty: req.user._id, isDeleted: false }).select("_id");
-    const subjectIds = facultySubjects.map((s) => s._id);
-    const facultyExams = await Exam.find({
-      $or: [{ createdBy: req.user._id }, { subject: { $in: subjectIds } }],
-      isDeleted: false,
-    }).select("_id");
-    const facultyExamIds = facultyExams.map((e) => e._id);
-    mongoQuery.$or = [{ facultyId: req.user._id }, { exam: { $in: facultyExamIds } }];
+    const { getFacultyAccessibleExamAndSubjectIds } = await import("../utils/facultyAccess.js");
+    const { examIds } = await getFacultyAccessibleExamAndSubjectIds(req.user._id);
+    mongoQuery.$or = [{ facultyId: req.user._id }, { exam: { $in: examIds } }];
   }
 
   if (exam) mongoQuery.exam = exam;

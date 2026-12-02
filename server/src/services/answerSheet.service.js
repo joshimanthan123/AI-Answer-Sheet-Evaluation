@@ -123,6 +123,19 @@ export const resolveSheetPageFileFromObj = (sheet, pageNumber = 1, type = "origi
   return null;
 };
 
+export const getPythonBinary = () => {
+  const candidates = [
+    path.join(process.cwd(), "..", "ocr-service", ".venv", "Scripts", "python.exe"),
+    path.join(process.cwd(), "ocr-service", ".venv", "Scripts", "python.exe"),
+    path.join(process.cwd(), "..", "ocr-service", ".venv", "bin", "python"),
+    path.join(process.cwd(), "ocr-service", ".venv", "bin", "python"),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return process.platform === "win32" ? "python" : "python3";
+};
+
 export const extractTextFromFile = (fileUrlOrPath) => {
   return new Promise((resolve) => {
     try {
@@ -139,7 +152,7 @@ export const extractTextFromFile = (fileUrlOrPath) => {
         scriptPath = path.join(process.cwd(), "ocr-service", "extract_file_text.py");
       }
       const ocrDir = path.dirname(scriptPath);
-      const pythonBin = process.platform === "win32" ? "python" : "python3";
+      const pythonBin = getPythonBinary();
 
       const handleOutput = (error, stdout) => {
         if (stdout) {
@@ -181,13 +194,21 @@ export const extractTextFromFile = (fileUrlOrPath) => {
       execFile(
         pythonBin,
         [scriptPath, absolutePath],
-        { timeout: 60000, env: { ...process.env, PYTHONPATH: ocrDir } },
+        {
+          timeout: 120000,
+          maxBuffer: 50 * 1024 * 1024,
+          env: { ...process.env, PYTHONPATH: ocrDir },
+        },
         (error, stdout) => {
           if (error && !stdout && pythonBin === "python3") {
             execFile(
               "python",
               [scriptPath, absolutePath],
-              { timeout: 60000, env: { ...process.env, PYTHONPATH: ocrDir } },
+              {
+                timeout: 120000,
+                maxBuffer: 50 * 1024 * 1024,
+                env: { ...process.env, PYTHONPATH: ocrDir },
+              },
               handleOutput
             );
             return;
@@ -210,18 +231,28 @@ export const recognizeStrokesViaCli = (payload) => {
         scriptPath = path.join(process.cwd(), "ocr-service", "recognize_strokes_cli.py");
       }
       const ocrDir = path.dirname(scriptPath);
-      const pythonBin = process.platform === "win32" ? "python" : "python3";
+      const pythonBin = getPythonBinary();
       const child = execFile(
         pythonBin,
         [scriptPath],
-        { timeout: 30000, env: { ...process.env, PYTHONPATH: ocrDir } },
+        {
+          timeout: 120000,
+          maxBuffer: 50 * 1024 * 1024,
+          env: { ...process.env, PYTHONPATH: ocrDir },
+        },
         (error, stdout) => {
           if (stdout) {
             try {
               const lines = stdout.trim().split("\n");
-              const lastLine = lines[lines.length - 1].trim();
-              const parsed = JSON.parse(lastLine);
-              return resolve(parsed);
+              for (let i = lines.length - 1; i >= 0; i--) {
+                const line = lines[i].trim();
+                if (line.startsWith('{"success"') || line.startsWith('{"data"') || line.startsWith('{')) {
+                  try {
+                    const parsed = JSON.parse(line);
+                    return resolve(parsed);
+                  } catch {}
+                }
+              }
             } catch (e) {
               logger.warn(`recognizeStrokesViaCli parse error: ${e.message}`);
             }
@@ -306,6 +337,15 @@ export const getAnswerSheetById = async (id, userId, userRole) => {
     const studentOwnerId = answerSheet.student && (answerSheet.student._id ? answerSheet.student._id.toString() : answerSheet.student.toString());
     if (studentOwnerId !== userId.toString()) {
       throw new ApiError(STATUS_CODES.FORBIDDEN, "Access denied. You do not own this answer sheet.");
+    }
+  }
+
+  // Enforce faculty authorization check
+  if (userRole === ROLES.FACULTY && userId) {
+    const { isFacultyAuthorizedForAnswerSheet } = await import("../utils/facultyAccess.js");
+    const isAuth = await isFacultyAuthorizedForAnswerSheet(answerSheet, userId);
+    if (!isAuth) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "Access denied. You do not have permission to view this answer sheet.");
     }
   }
 
@@ -634,40 +674,36 @@ export const getAllAnswerSheets = async (query = {}, userId, userRole) => {
       { submissionStatus: "Started", submissionType: "DIGITAL", answers: { $size: 0 } }
     ];
   } else if (userRole === ROLES.FACULTY && userId) {
-    const facultySubjects = await Subject.find({ faculty: userId, isDeleted: false }).select("_id");
-    const subjectIds = facultySubjects.map((s) => s._id);
-    const facultyExams = await Exam.find({
-      $or: [{ createdBy: userId }, { subject: { $in: subjectIds } }],
-      isDeleted: false,
-    }).select("_id");
-    const examIds = facultyExams.map((e) => e._id);
+    const { getFacultyAccessibleExamAndSubjectIds } = await import("../utils/facultyAccess.js");
+    const { examIds } = await getFacultyAccessibleExamAndSubjectIds(userId);
     const allowedExamIdStrs = new Set(examIds.map((id) => id.toString()));
 
-    if (exam && typeof exam === "string") {
-      if (!allowedExamIdStrs.has(exam)) {
+    const requestedExamStr = exam ? (exam._id ? exam._id.toString() : exam.toString()) : null;
+    if (requestedExamStr) {
+      if (!allowedExamIdStrs.has(requestedExamStr)) {
         return {
           data: [],
           pagination: { total: 0, page: Number(page), limit: Number(limit), totalPages: 0 },
         };
       }
-      mongoQuery.exam = exam;
+      mongoQuery.exam = requestedExamStr;
     } else {
       mongoQuery.exam = { $in: examIds };
     }
-    if (student && typeof student === "string") {
-      mongoQuery.student = student;
+    if (student) {
+      mongoQuery.student = student._id ? student._id.toString() : student.toString();
     }
   } else {
-    if (student && typeof student === "string") {
-      mongoQuery.student = student;
+    if (student) {
+      mongoQuery.student = student._id ? student._id.toString() : student.toString();
     }
-    if (exam && typeof exam === "string") {
-      mongoQuery.exam = exam;
+    if (exam) {
+      mongoQuery.exam = exam._id ? exam._id.toString() : exam.toString();
     }
   }
 
-  if (subject && typeof subject === "string") {
-    mongoQuery.subject = subject;
+  if (subject) {
+    mongoQuery.subject = subject._id ? subject._id.toString() : subject.toString();
   }
 
   if (submissionStatus && typeof submissionStatus === "string") {
@@ -938,16 +974,21 @@ export const getExamAnswerSheets = async (examId, userId, userRole) => {
     throw new ApiError(STATUS_CODES.NOT_FOUND, "Exam not found");
   }
 
-  // If role is faculty, ensure ownership
-  if (userRole === ROLES.FACULTY && exam.createdBy.toString() !== userId.toString()) {
-    throw new ApiError(STATUS_CODES.FORBIDDEN, "You do not own this exam");
+  // If role is faculty, ensure ownership or department access
+  if (userRole === ROLES.FACULTY) {
+    const { isFacultyAuthorizedForExam } = await import("../utils/facultyAccess.js");
+    const isAuth = await isFacultyAuthorizedForExam(exam, userId);
+    if (!isAuth) {
+      throw new ApiError(STATUS_CODES.FORBIDDEN, "You do not own this exam");
+    }
   }
 
-  // Self-healing: Ensure all answer sheets for this exam have facultyId set to exam.createdBy
-  if (exam.createdBy) {
+  // Self-healing: Ensure all answer sheets for this exam have facultyId set
+  const defaultFacultyId = exam.createdBy || (exam.subject && exam.subject.faculty) || userId;
+  if (defaultFacultyId) {
     await AnswerSheet.updateMany(
       { exam: examId, $or: [{ facultyId: { $exists: false } }, { facultyId: null }], isDeleted: false },
-      { $set: { facultyId: exam.createdBy } }
+      { $set: { facultyId: defaultFacultyId } }
     );
   }
 

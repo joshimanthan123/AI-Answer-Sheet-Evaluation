@@ -26,10 +26,10 @@ if (missingEnv.length > 0) {
 }
 
 const env = {
-  PORT: parseInt(process.env.APP_PORT || "3000", 10),
+  PORT: parseInt(process.env.PORT || process.env.APP_PORT || "5000", 10),
   NODE_ENV: process.env.NODE_ENV || "development",
   MONGODB_URI: process.env.MONGODB_URI || "mongodb://localhost:27017/ai_evaluation_db",
-  CORS_ORIGIN: process.env.CORS_ORIGIN || "http://localhost:3000",
+  CORS_ORIGIN: process.env.CORS_ORIGIN || "http://localhost:3000,http://localhost:5173",
   JWT: {
     ACCESS_SECRET: process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET,
     REFRESH_SECRET: process.env.JWT_REFRESH_SECRET,

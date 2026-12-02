@@ -245,11 +245,12 @@ export const registerUser = async (userData) => {
 
 export const loginUser = async (email, password) => {
   const isMock = isDatabaseMockMode();
+  const normalizedEmail = (email || "").trim().toLowerCase();
 
   let user;
 
   if (isMock) {
-    const found = mockUsersDb.find((u) => u.email.toLowerCase() === email.toLowerCase());
+    const found = mockUsersDb.find((u) => u.email.toLowerCase() === normalizedEmail);
     if (!found || found.password !== password) {
       throw new ApiError(STATUS_CODES.UNAUTHORIZED, MESSAGES.AUTH.INVALID_CREDENTIALS);
     }
@@ -257,7 +258,7 @@ export const loginUser = async (email, password) => {
     delete rest.password;
     user = rest;
   } else {
-    user = await User.findOne({ email });
+    user = await User.findOne({ email: normalizedEmail });
     if (!user) {
       throw new ApiError(STATUS_CODES.UNAUTHORIZED, MESSAGES.AUTH.INVALID_CREDENTIALS);
     }

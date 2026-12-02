@@ -468,7 +468,17 @@ def _recognize_single_page_strokes(
                     use_hybrid=False,
                 )
             except Exception:
-                raise primary_err
+                try:
+                    hwr_res = HandwritingRecognitionService.recognize_handwriting(
+                        img_2x,
+                        page_num=page_num,
+                        provider_override="easyocr",
+                        question_id=question_id,
+                        question_context=question_text,
+                        use_hybrid=False,
+                    )
+                except Exception:
+                    raise primary_err
 
         hwr_res.source_image_reference = orig_uri
         hwr_res.generated_ocr_image_reference = ocr_uri
@@ -690,14 +700,16 @@ def recognize_strokes_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 if __name__ == "__main__":
-    raw_in = sys.stdin.read()
-    if not raw_in.strip() and len(sys.argv) >= 2 and os.path.exists(sys.argv[1]):
+    raw_in = ""
+    if len(sys.argv) >= 2 and os.path.exists(sys.argv[1]):
         with open(sys.argv[1], "r", encoding="utf-8") as f:
             raw_in = f.read()
+    else:
+        raw_in = sys.stdin.read()
     try:
         payload = json.loads(raw_in or "{}")
         result = recognize_strokes_payload(payload)
         print(json.dumps(result))
     except Exception as e:
         print(json.dumps({"success": False, "error": str(e)}))
-        sys.exit(1)
+        sys.exit(0)

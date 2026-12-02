@@ -48,16 +48,25 @@ def _get_ocr_engine():
     try:
         try:
             _ocr_engine = PaddleOCR(
-                use_angle_cls=use_angle_cls,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
                 lang=lang,
                 use_gpu=getattr(settings, "PADDLE_USE_GPU", False),
-                show_log=False
+                enable_mkldnn=False,
             )
         except (TypeError, ValueError):
-            _ocr_engine = PaddleOCR(
-                use_angle_cls=use_angle_cls,
-                lang=lang
-            )
+            try:
+                _ocr_engine = PaddleOCR(
+                    use_angle_cls=False,
+                    lang=lang,
+                    enable_mkldnn=False,
+                )
+            except (TypeError, ValueError):
+                _ocr_engine = PaddleOCR(
+                    lang=lang,
+                    enable_mkldnn=False
+                )
     except Exception as exc:
         raise PaddleProviderError(f"Failed to initialize PaddleOCR engine: {exc}") from exc
 
