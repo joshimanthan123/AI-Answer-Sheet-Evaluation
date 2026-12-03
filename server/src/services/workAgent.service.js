@@ -1,6 +1,5 @@
 import mongoose from "mongoose";
 import AnswerSheet from "../models/AnswerSheet.js";
-import Evaluation from "../models/Evaluation.js";
 import WorkAgentRun from "../models/WorkAgentRun.js";
 import WorkAgentTask from "../models/WorkAgentTask.js";
 import answerSheetService from "./answerSheet.service.js";
@@ -234,7 +233,7 @@ async function runWorker(runId) {
           break;
         }
         logger.error(`[WorkAgent] Task ${task._id} failed: ${error.message}`);
-        const retryable = task.attempts < 3 && !/ANSWER_SHEET_NOT_FOUND|WORK_AGENT_TASK_TIMEOUT|AUTHENTICATED_FACULTY_REQUIRED/.test(String(error.message || ""));
+        const retryable = task.attempts < 3 && !/ANSWER_SHEET_NOT_FOUND|WORK_AGENT_TASK_TIMEOUT|AUTHENTICATED_FACULTY_REQUIRED|InvalidSignatureException|ExpiredToken|UnrecognizedClientException|InvalidClientTokenId/.test(String(error.message || ""));
         await WorkAgentTask.updateOne({ _id: task._id }, {
           $set: retryable
             ? { status: "pending", lastError: error.message || "Task failed; retry scheduled", lockedAt: null }
