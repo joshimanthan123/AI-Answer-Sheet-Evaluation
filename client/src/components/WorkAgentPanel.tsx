@@ -18,10 +18,12 @@ export const WorkAgentPanel: React.FC = () => {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
 
-  const refresh = useCallback(async (runId: string) => {
-    const next = await facultyService.getWorkAgentRun(runId);
-    setSnapshot(next);
-    return next;
+  useEffect(() => {
+    let active = true;
+    facultyService.getActiveWorkAgent()
+      .then((current) => { if (active && current?.run?._id) setSnapshot(current); })
+      .catch((err: any) => { if (active) setError(err?.message || 'Unable to restore active Work Agent.'); });
+    return () => { active = false; };
   }, []);
 
   const start = async () => {
