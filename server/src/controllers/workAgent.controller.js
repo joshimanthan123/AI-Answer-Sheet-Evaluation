@@ -10,6 +10,11 @@ import {
   cancelWorkAgent,
 } from "../services/workAgent.service.js";
 
+const getRunSnapshot = async (run, user) => {
+  if (!run?._id) return run;
+  return getWorkAgentRun(run._id, user);
+};
+
 export const start = asyncHandler(async (req, res) => {
   const result = await startWorkAgent(req.user);
   return sendSuccess(
@@ -29,19 +34,19 @@ export const getRun = asyncHandler(async (req, res) => {
 export const pause = asyncHandler(async (req, res) => {
   const result = await pauseWorkAgent(req.params.runId, req.user);
   if (!result) throw new ApiError(STATUS_CODES.CONFLICT, "Work Agent cannot be paused in its current state.");
-  return sendSuccess(res, STATUS_CODES.OK, "Work Agent paused.", result);
+  return sendSuccess(res, STATUS_CODES.OK, "Work Agent paused.", await getRunSnapshot(result, req.user));
 });
 
 export const resume = asyncHandler(async (req, res) => {
   const result = await resumeWorkAgent(req.params.runId, req.user);
   if (!result) throw new ApiError(STATUS_CODES.CONFLICT, "Work Agent cannot be resumed in its current state.");
-  return sendSuccess(res, STATUS_CODES.OK, "Work Agent resumed.", result);
+  return sendSuccess(res, STATUS_CODES.OK, "Work Agent resumed.", await getRunSnapshot(result, req.user));
 });
 
 export const cancel = asyncHandler(async (req, res) => {
   const result = await cancelWorkAgent(req.params.runId, req.user);
   if (!result) throw new ApiError(STATUS_CODES.CONFLICT, "Work Agent cannot be cancelled in its current state.");
-  return sendSuccess(res, STATUS_CODES.OK, "Work Agent cancelled.", result);
+  return sendSuccess(res, STATUS_CODES.OK, "Work Agent cancelled.", await getRunSnapshot(result, req.user));
 });
 
 export default { start, getRun, pause, resume, cancel };
