@@ -229,7 +229,8 @@ async function runWorker(runId) {
         await processAnswerSheetTask(task);
       } catch (error) {
         if (["WORK_AGENT_PAUSED", "WORK_AGENT_CANCELLED"].includes(error?.code)) {
-          await WorkAgentTask.updateOne({ _id: task._id, status: "processing" }, { $set: { status: "pending", lockedAt: null } });
+          const nextStatus = error.code === "WORK_AGENT_CANCELLED" ? "cancelled" : "pending";
+          await WorkAgentTask.updateOne({ _id: task._id, status: "processing" }, { $set: { status: nextStatus, lockedAt: null } });
           break;
         }
         logger.error(`[WorkAgent] Task ${task._id} failed: ${error.message}`);
@@ -254,9 +255,9 @@ async function runWorker(runId) {
           : "completed";
         current.status = finalStatus;
         current.completedAt = new Date();
-        current.activeKey = undefined;
         current.currentTaskId = null;
         await current.save();
+        await WorkAgentRun.updateOne({ _id: current._id }, { $unset: { activeKey: 1 } });
       }
     }
   } catch (error) {
@@ -298,7 +299,7 @@ export async function startWorkAgent(user) {
     const sheets = await discoverSheets(user);
     const docs = sheets.map((sheet, index) => ({
       runId: run._id,
-      facultyId,
+      facultyId: isAdmin(user) ? (sheet.facultyId || facultyId) : facultyId,
       answerSheetId: sheet._id,
       type: "PROCESS_ANSWER_SHEET",
       status: "pending",
