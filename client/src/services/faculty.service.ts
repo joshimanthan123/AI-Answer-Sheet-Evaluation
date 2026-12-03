@@ -68,6 +68,11 @@ export interface WorkAgentSnapshot {
 }
 
 export const facultyService = {
+  getActiveWorkAgent: async (): Promise<WorkAgentSnapshot | null> => {
+    const response: any = await apiClient.get('/faculty/work-agent/active');
+    return response?.data ?? response ?? null;
+  },
+
   startWorkAgent: async (): Promise<WorkAgentSnapshot> => {
     const response: any = await apiClient.post('/faculty/work-agent/start');
     const payload = response?.data ?? response;
