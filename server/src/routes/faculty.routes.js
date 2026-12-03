@@ -17,6 +17,7 @@ router.use(authMiddleware);
 router.use(authorize(ROLES.FACULTY, ROLES.ADMIN));
 
 // Autonomous Faculty Work Agent (all endpoints remain behind faculty/admin authorization).
+router.get("/work-agent/active", workAgentController.getActive);
 router.post("/work-agent/start", workAgentController.start);
 router.get("/work-agent/:runId", workAgentController.getRun);
 router.post("/work-agent/:runId/pause", workAgentController.pause);
