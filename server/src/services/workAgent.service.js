@@ -18,7 +18,6 @@ const EVALUATION_ACTIVE = new Set([
   "AI_EVALUATING", "VALIDATING_RESULT", "processing", "AI_PENDING",
   "HWR_PROCESSING", "PROMPT_GENERATION", "LLM_PROCESSING", "GRADING",
 ]);
-const TERMINAL_RUNS = new Set(["completed", "completed_with_attention", "failed", "cancelled"]);
 const activeWorkers = new Set();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -126,7 +125,7 @@ async function processAnswerSheetTask(task) {
         task.runId
       );
     } else {
-      await answerSheetService.retryAnswerSheet(sheet._id, task.facultyId);
+      await answerSheetService.retryAnswerSheet(sheet._id, sheet.facultyId || task.facultyId);
       await waitForSheet(
         sheet._id,
         (s) => OCR_DONE.has(s.ocrStatus),
@@ -327,6 +326,16 @@ export async function startWorkAgent(user) {
     });
     throw error;
   }
+}
+
+export async function getActiveWorkAgent(user) {
+  if (!user?._id) throw new Error("AUTHENTICATED_FACULTY_REQUIRED");
+  const run = await WorkAgentRun.findOne({
+    facultyId: user._id,
+    status: { $in: ["running", "paused"] },
+  }).sort({ createdAt: -1 }).select("_id").lean();
+  if (!run) return null;
+  return getWorkAgentRun(run._id, user);
 }
 
 export async function getWorkAgentRun(runId, user) {
