@@ -40,7 +40,55 @@ export interface FacultyQueueItem {
   evaluationCompletedAt?: string;
 }
 
+export interface WorkAgentTaskSnapshot {
+  _id: string;
+  answerSheetId?: { _id?: string; uploadedFileName?: string; submissionType?: string } | string;
+  type: string;
+  status: string;
+  stage: string;
+  attempts: number;
+  requiresFacultyReview?: boolean;
+  reviewReason?: string | null;
+  result?: Record<string, any> | null;
+  lastError?: string | null;
+}
+
+export interface WorkAgentSnapshot {
+  run: {
+    _id: string;
+    status: string;
+    totalTasks: number;
+    completedTasks: number;
+    failedTasks: number;
+    reviewTasks: number;
+    startedAt?: string;
+    completedAt?: string | null;
+  };
+  tasks: WorkAgentTaskSnapshot[];
+}
+
 export const facultyService = {
+  startWorkAgent: async (): Promise<WorkAgentSnapshot> => {
+    const response: any = await apiClient.post('/faculty/work-agent/start');
+    const payload = response?.data ?? response;
+    return payload?.data ?? payload;
+  },
+
+  getWorkAgentRun: async (runId: string): Promise<WorkAgentSnapshot> => {
+    const response: any = await apiClient.get(`/faculty/work-agent/${runId}`);
+    const payload = response?.data ?? response;
+    return payload?.data ?? payload;
+  },
+
+  workAgentAction: async (
+    runId: string,
+    action: 'pause' | 'resume' | 'cancel'
+  ): Promise<WorkAgentSnapshot> => {
+    const response: any = await apiClient.post(`/faculty/work-agent/${runId}/${action}`);
+    const payload = response?.data ?? response;
+    return payload?.data ?? payload;
+  },
+
   getDashboardData: async (subjectId?: string): Promise<any> => {
     const params = subjectId ? { subjectId } : undefined;
     const response: any = await apiClient.get('/faculty/dashboard', { params });
