@@ -7,6 +7,11 @@ const startServer = async () => {
     // 1. Establish database connection
     await connectDB();
 
+    // Recover persisted Faculty Work Agent runs after MongoDB is available.
+    const { resumeInterruptedWorkAgentRuns } = await import("./src/services/workAgent.service.js");
+    const recoveredRuns = await resumeInterruptedWorkAgentRuns();
+    logger.info(`[WorkAgent] Startup recovery checked ${recoveredRuns} active run(s).`);
+
     // 2. Start Express Listener on 0.0.0.0:3000
     const server = app.listen(env.PORT, "0.0.0.0", () => {
       logger.info(`[Server] Ecosystem up running successfully in "${env.NODE_ENV}" environment.`);
