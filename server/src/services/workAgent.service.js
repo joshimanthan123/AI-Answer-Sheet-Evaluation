@@ -67,7 +67,7 @@ async function refreshRunCounts(runId) {
     WorkAgentTask.countDocuments({ runId }),
     WorkAgentTask.countDocuments({ runId, status: "completed" }),
     WorkAgentTask.countDocuments({ runId, status: "failed" }),
-    WorkAgentTask.countDocuments({ runId, status: "review_required" }),
+    WorkAgentTask.countDocuments({ runId, $or: [{ status: "review_required" }, { requiresFacultyReview: true }] }),
     WorkAgentTask.findOne({ runId, status: "processing" }).select("_id").lean(),
   ]);
   await WorkAgentRun.updateOne({ _id: runId }, {
@@ -178,8 +178,8 @@ async function processAnswerSheetTask(task) {
     const summary = evaluated.evaluationSummary || {};
     await WorkAgentTask.updateOne({ _id: task._id }, {
       $set: {
-        status: "completed",
-        stage: "verification",
+        status: "review_required",
+        stage: "faculty_review",
         result: {
           ocrStatus: evaluated.ocrStatus,
           evaluationStatus: evaluated.evaluationStatus,
@@ -199,8 +199,8 @@ async function processAnswerSheetTask(task) {
   // Existing completed AI evaluations are not re-run; faculty review remains a separate decision.
   await WorkAgentTask.updateOne({ _id: task._id }, {
     $set: {
-      status: "completed",
-      stage: "verification",
+      status: ["APPROVED", "FINALIZED", "RESULT_PUBLISHED"].includes(String(afterOcr.reviewStatus || "").toUpperCase()) ? "completed" : "review_required",
+      stage: ["APPROVED", "FINALIZED", "RESULT_PUBLISHED"].includes(String(afterOcr.reviewStatus || "").toUpperCase()) ? "verification" : "faculty_review",
       result: { ocrStatus: afterOcr.ocrStatus, evaluationStatus },
       requiresFacultyReview: !["APPROVED", "FINALIZED", "RESULT_PUBLISHED"].includes(String(afterOcr.reviewStatus || "").toUpperCase()),
       reviewReason: "AI results remain subject to the existing faculty review and approval workflow.",
@@ -234,9 +234,13 @@ async function runWorker(runId) {
           break;
         }
         logger.error(`[WorkAgent] Task ${task._id} failed: ${error.message}`);
+        const retryable = task.attempts < 3 && !/ANSWER_SHEET_NOT_FOUND|WORK_AGENT_TASK_TIMEOUT|AUTHENTICATED_FACULTY_REQUIRED/.test(String(error.message || ""));
         await WorkAgentTask.updateOne({ _id: task._id }, {
-          $set: { status: "failed", lastError: error.message || "Task failed", completedAt: new Date(), lockedAt: null },
+          $set: retryable
+            ? { status: "pending", lastError: error.message || "Task failed; retry scheduled", lockedAt: null }
+            : { status: "failed", lastError: error.message || "Task failed", completedAt: new Date(), lockedAt: null },
         });
+        if (retryable) await sleep(3000);
       }
       await refreshRunCounts(runId);
     }
@@ -275,12 +279,21 @@ export async function startWorkAgent(user) {
     return { run: active, alreadyRunning: true };
   }
 
-  const run = await WorkAgentRun.create({
-    facultyId,
-    activeKey: idString(facultyId),
-    status: "running",
-    startedAt: new Date(),
-  });
+  let run;
+  try {
+    run = await WorkAgentRun.create({
+      facultyId,
+      activeKey: idString(facultyId),
+      status: "running",
+      startedAt: new Date(),
+    });
+  } catch (error) {
+    if (error?.code === 11000) {
+      const existing = await WorkAgentRun.findOne({ activeKey: idString(facultyId) }).lean();
+      if (existing) return { run: existing, alreadyRunning: true };
+    }
+    throw error;
+  }
 
   try {
     const sheets = await discoverSheets(user);
