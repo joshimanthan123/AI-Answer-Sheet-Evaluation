@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { facultyService, WorkAgentSnapshot } from '../services/faculty.service';
 
 const statusTone: Record<string, string> = {
@@ -147,16 +147,22 @@ export const WorkAgentPanel: React.FC = () => {
             <div className="border border-outline-variant/30 rounded-xl overflow-hidden">
               <div className="px-3 py-2 bg-surface-container-low text-[10px] font-bold uppercase tracking-wide text-on-surface-variant">Task activity</div>
               <div className="divide-y divide-outline-variant/20 max-h-56 overflow-y-auto">
-                {tasks.map((task) => (
+                {tasks.map((task) => {
+                  const sheetRef = task.answerSheetId;
+                  const sheetLabel = typeof sheetRef === 'object' && sheetRef
+                    ? (sheetRef.uploadedFileName || sheetRef._id || 'Answer sheet')
+                    : (sheetRef || 'Answer sheet');
+                  return (
                   <div key={task._id} className="px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="text-xs font-semibold text-on-surface truncate">{task.answerSheetId?.uploadedFileName || task.answerSheetId?._id || 'Answer sheet'}</div>
+                      <div className="text-xs font-semibold text-on-surface truncate">{sheetLabel}</div>
                       <div className="text-[10px] text-on-surface-variant">{String(task.stage).replaceAll('_', ' ')}{task.reviewReason ? ` · ${task.reviewReason}` : ''}</div>
                       {task.lastError && <div className="text-[10px] text-error">{task.lastError}</div>}
                     </div>
                     <span className={`shrink-0 text-[10px] font-bold uppercase ${task.status === 'completed' ? 'text-green-600' : task.status === 'failed' ? 'text-error' : task.status === 'review_required' ? 'text-amber-600' : 'text-primary'}`}>{String(task.status).replaceAll('_', ' ')}</span>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
