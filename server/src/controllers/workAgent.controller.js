@@ -5,6 +5,7 @@ import ApiError from "../utils/ApiError.js";
 import {
   startWorkAgent,
   getWorkAgentRun,
+  getActiveWorkAgent,
   pauseWorkAgent,
   resumeWorkAgent,
   cancelWorkAgent,
@@ -23,6 +24,11 @@ export const start = asyncHandler(async (req, res) => {
     result.alreadyRunning ? "Your Work Agent is already running." : "Work Agent started.",
     result
   );
+});
+
+export const getActive = asyncHandler(async (req, res) => {
+  const result = await getActiveWorkAgent(req.user);
+  return sendSuccess(res, STATUS_CODES.OK, "Active Work Agent retrieved.", result);
 });
 
 export const getRun = asyncHandler(async (req, res) => {
