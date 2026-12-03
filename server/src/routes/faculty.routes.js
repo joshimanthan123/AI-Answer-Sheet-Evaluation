@@ -3,6 +3,7 @@ import facultyController from "../controllers/faculty.controller.js";
 import examController from "../controllers/exam.controller.js";
 import answerSheetController from "../controllers/answerSheet.controller.js";
 import resultPublicationController from "../controllers/resultPublication.controller.js";
+import workAgentController from "../controllers/workAgent.controller.js";
 import authMiddleware from "../middleware/auth.middleware.js";
 import { authorize } from "../middleware/role.middleware.js";
 import { ROLES } from "../constants/roles.js";
@@ -14,6 +15,13 @@ const router = express.Router();
 
 router.use(authMiddleware);
 router.use(authorize(ROLES.FACULTY, ROLES.ADMIN));
+
+// Autonomous Faculty Work Agent (all endpoints remain behind faculty/admin authorization).
+router.post("/work-agent/start", workAgentController.start);
+router.get("/work-agent/:runId", workAgentController.getRun);
+router.post("/work-agent/:runId/pause", workAgentController.pause);
+router.post("/work-agent/:runId/resume", workAgentController.resume);
+router.post("/work-agent/:runId/cancel", workAgentController.cancel);
 
 router.get("/dashboard", facultyController.getFacultyDashboard);
 router.get("/profile", facultyController.getFacultyProfile);
