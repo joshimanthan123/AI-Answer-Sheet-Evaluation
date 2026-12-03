@@ -6,6 +6,7 @@ import subjectService from '../../services/subject.service';
 import { Subject } from '../../types';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import { getErrorMessage } from '../../utils/fileDownload';
+import WorkAgentPanel from '../../components/WorkAgentPanel';
 
 export const FacultyDashboard: React.FC = () => {
   const { user } = useAuth();
@@ -122,6 +123,8 @@ export const FacultyDashboard: React.FC = () => {
           {errorRec}
         </div>
       )}
+
+      <WorkAgentPanel />
 
       {Number(stats.failedEvaluations || 0) > 0 && (
         <div className="p-4 bg-amber-50 dark:bg-amber-950/20 border border-amber-300/60 dark:border-amber-700/40 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
