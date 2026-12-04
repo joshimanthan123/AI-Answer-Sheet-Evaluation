@@ -63,3 +63,29 @@ viewer_error.txt
 output.txt
 tmp_*
 
+
+
+# Environment and dependencies
+.env
+.env.*
+node_modules/
+.venv/
+venv/
+__pycache__/
+
+# Build files
+dist/
+build/
+
+# Demo videos
+project-demo/*.mp4
+project-demo/*.webm
+
+# Playwright generated files
+playwright-report/
+test-results/
+
+# OCR debug images
+ocr-service/debug/
+
+
