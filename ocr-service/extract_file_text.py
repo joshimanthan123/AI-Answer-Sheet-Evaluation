@@ -29,6 +29,7 @@ except Exception:
         return (text or "", {"corrections_applied": 0, "changes": []})
 
 _AWS_REGION_RE = re.compile(r"^[a-z]{2}-[a-z]+-\d+$")
+_TEXTRACT_AUTH_DISABLED_REASON: Optional[str] = None
 
 
 def _clean_env_val(val: Optional[str], var_names: Tuple[str, ...] = ()) -> str:
@@ -109,6 +110,10 @@ def _call_textract_sigv4(image_bytes: bytes) -> Dict[str, Any]:
     Used when boto3/cv2 wheels are not installed in the system Python runtime, while preserving
     real Amazon Textract OCR without mock/fake text.
     """
+    global _TEXTRACT_AUTH_DISABLED_REASON
+    if _TEXTRACT_AUTH_DISABLED_REASON:
+        return {"configured": True, "error": _TEXTRACT_AUTH_DISABLED_REASON}
+
     creds = _load_aws_credentials_from_env_or_files()
     access_key = creds.get("access_key", "")
     secret_key = creds.get("secret_key", "")
@@ -215,13 +220,14 @@ def _call_textract_sigv4(image_bytes: bytes) -> Dict[str, Any]:
                     hint = " Temporary ASIA* access key requires AWS_SESSION_TOKEN."
                 elif len(access_key) != 20 or len(secret_key) != 40:
                     hint = " AWS_ACCESS_KEY_ID must be 20 chars and AWS_SECRET_ACCESS_KEY must be 40 chars."
+                _TEXTRACT_AUTH_DISABLED_REASON = (
+                    f"Amazon Textract authentication error ({err_type}): {safe_detail} "
+                    f"[{', '.join(diag_parts)}].{hint} "
+                    "Refresh AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_SESSION_TOKEN."
+                )
                 return {
                     "configured": True,
-                    "error": (
-                        f"Amazon Textract authentication error ({err_type}): {safe_detail} "
-                        f"[{', '.join(diag_parts)}].{hint} "
-                        "Refresh AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_SESSION_TOKEN."
-                    ),
+                    "error": _TEXTRACT_AUTH_DISABLED_REASON,
                 }
             return {"configured": True, "error": f"Amazon Textract API error ({err_type or http_err.code}): {err_msg}"}
         except Exception:

@@ -231,6 +231,11 @@ export const facultyService = {
     return response?.data ?? response;
   },
 
+  rejectReview: async (answerSheetId: string, reason?: string): Promise<any> => {
+    const response: any = await apiClient.post(`/faculty/answer-sheets/${answerSheetId}/reject-review`, { reason });
+    return response?.data ?? response;
+  },
+
   finalizeReview: async (answerSheetId: string): Promise<any> => {
     const response: any = await apiClient.post(`/faculty/answer-sheets/${answerSheetId}/finalize-student`);
     return response?.data ?? response;

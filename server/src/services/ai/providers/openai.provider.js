@@ -49,7 +49,22 @@ export class OpenAiLlmProvider {
 
         if (!response.ok) {
           const errText = await response.text();
-          throw new Error(`OpenAI HTTP Error: ${response.status} - ${errText}`);
+          const status = response.status;
+          if (status === 401 || status === 403) {
+            const authErr = new ApiError(
+              STATUS_CODES.BAD_GATEWAY,
+              `OpenAI authentication failed (${status}). Verify OPENAI_API_KEY.`
+            );
+            authErr.nonRetryable = true;
+            throw authErr;
+          }
+          if (status === 429) {
+            const retryAfter = Number(response.headers.get("retry-after") || 0);
+            const rateErr = new Error(`OpenAI rate limit exceeded (429): ${errText.slice(0, 200)}`);
+            rateErr.retryAfterMs = retryAfter > 0 ? retryAfter * 1000 : attempt * 2000;
+            throw rateErr;
+          }
+          throw new Error(`OpenAI HTTP Error: ${status} - ${errText.slice(0, 240)}`);
         }
 
         const data = await response.json();
@@ -96,13 +111,15 @@ export class OpenAiLlmProvider {
         };
 
       } catch (err) {
-        if (attempt >= maxRetries) {
+        if (err?.nonRetryable || attempt >= maxRetries) {
+          if (err instanceof ApiError) throw err;
           throw new ApiError(
             STATUS_CODES.BAD_GATEWAY,
             `OpenAI Evaluation failed after ${attempt} attempts: ${err.message}`
           );
         }
-        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+        const backoffMs = err?.retryAfterMs || attempt * 1000;
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
       }
     }
   }

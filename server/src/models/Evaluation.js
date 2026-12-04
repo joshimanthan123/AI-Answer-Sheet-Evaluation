@@ -439,6 +439,7 @@ const evaluationSchema = new mongoose.Schema(
             "RE_EVALUATION_REQUESTED",
             "REVISION_REQUESTED",
             "REVIEW_APPROVED",
+            "REVIEW_REJECTED",
             "EVALUATION_FINALIZED",
             "RESULT_PUBLISHED",
             "RESULT_UNPUBLISHED",
@@ -475,6 +476,7 @@ const evaluationSchema = new mongoose.Schema(
 evaluationSchema.index({ answerSheet: 1, isDeleted: 1 });
 evaluationSchema.index({ evaluationStatus: 1, isDeleted: 1 });
 evaluationSchema.index({ evaluatedBy: 1, isDeleted: 1 });
+evaluationSchema.index({ isDeleted: 1, updatedAt: -1 });
 
 const Evaluation = mongoose.model("Evaluation", evaluationSchema);
 export default Evaluation;

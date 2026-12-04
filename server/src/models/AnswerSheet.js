@@ -188,8 +188,15 @@ const answerSheetSchema = new mongoose.Schema(
           "Auto Saving",
           "Submitted",
           "Pending AI Evaluation",
+          "OCR Completed",
+          "Evaluating",
+          "Evaluation Completed",
+          "Awaiting Faculty Review",
           "Faculty Review",
+          "Approved",
           "Published",
+          "OCR Failed",
+          "Evaluation Failed",
         ],
         message: "Invalid submission status",
       },
@@ -488,6 +495,7 @@ const answerSheetSchema = new mongoose.Schema(
         "READY_FOR_FACULTY_REVIEW",
         "FACULTY_REVIEW_IN_PROGRESS",
         "REVISION_REQUIRED",
+        "REJECTED",
         "APPROVED",
         "FINALIZED",
         "READY_FOR_RESULT_PUBLICATION",
@@ -514,6 +522,53 @@ const answerSheetSchema = new mongoose.Schema(
     finalizedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
+    },
+    approvedAt: {
+      type: Date,
+      default: null,
+    },
+    rejectedAt: {
+      type: Date,
+      default: null,
+    },
+    rejectionReason: {
+      type: String,
+      default: null,
+    },
+    ocrStartedAt: {
+      type: Date,
+      default: null,
+    },
+    ocrCompletedAt: {
+      type: Date,
+      default: null,
+    },
+    hasLowConfidenceOcr: {
+      type: Boolean,
+      default: false,
+    },
+    lowConfidenceQuestions: {
+      type: [Number],
+      default: [],
+    },
+    agentLock: {
+      lockedBy: { type: String, default: null },
+      lockedAt: { type: Date, default: null },
+      attempts: { type: Number, default: 0 },
+      lastAttemptAt: { type: Date, default: null },
+      nextRetryAt: { type: Date, default: null },
+    },
+    processingLogs: {
+      type: [
+        {
+          timestamp: { type: Date, default: Date.now },
+          stage: { type: String, default: "agent" },
+          status: { type: String, default: "info" },
+          message: { type: String, default: "" },
+          attempt: { type: Number, default: 1 },
+        },
+      ],
+      default: [],
     },
     resultPublication: {
       status: {
@@ -573,6 +628,9 @@ answerSheetSchema.index({ student: 1, isDeleted: 1 });
 answerSheetSchema.index({ exam: 1, isDeleted: 1 });
 answerSheetSchema.index({ student: 1, exam: 1, isDeleted: 1 });
 answerSheetSchema.index({ submissionStatus: 1, isDeleted: 1 });
+answerSheetSchema.index({ exam: 1, reviewStatus: 1, "resultPublication.status": 1, isDeleted: 1 });
+answerSheetSchema.index({ facultyId: 1, isDeleted: 1, exam: 1 });
+answerSheetSchema.index({ isDeleted: 1, isFinalSubmission: 1, submissionStatus: 1, reviewStatus: 1, evaluationStatus: 1 });
 
 answerSheetSchema.pre("save", function (next) {
   if (this.uploadedFileUrl && !this.documentReference) {

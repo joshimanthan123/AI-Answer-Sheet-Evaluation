@@ -14,6 +14,8 @@ import ApiError from "../../utils/ApiError.js";
 import { STATUS_CODES } from "../../constants/statusCodes.js";
 import env from "../../config/env.js";
 import referenceRetrievalService from "./referenceRetrieval.service.js";
+import { emitSubmissionUpdate } from "../realtimeEvents.service.js";
+import { appendProcessingLog, CANONICAL_STATUSES } from "../../utils/submissionStatus.js";
 import {
   ACTIVE_EVALUATION_STATES,
   validateMarks,
@@ -32,7 +34,13 @@ export class EvaluationPipelineService {
 
   async queueEvaluation(answerSheetId, userId, options = {}) {
 
-    const { scope = "FULL_SHEET", questionNumber = null, reEvaluate = false } = options;
+    const {
+      scope = "FULL_SHEET",
+      questionNumber = null,
+      reEvaluate = false,
+      answerKeyId = null,
+      previousYearAnswerSheetIds = [],
+    } = options;
 
     const answerSheet = await AnswerSheet.findOne({
       _id: answerSheetId,
@@ -196,6 +204,8 @@ export class EvaluationPipelineService {
       scope,
       questionNumber,
       reEvaluate,
+      answerKeyId,
+      previousYearAnswerSheetIds,
     }).catch((err) => {
       logger.error(
         `Background AI Evaluation failure for answerSheet ${answerSheetId}: ${err.message}`
@@ -206,7 +216,12 @@ export class EvaluationPipelineService {
   }
 
   async runPipeline(evaluationId, answerSheetId, userId, attemptNo, options = {}) {
-    const { scope = "FULL_SHEET", questionNumber = null, reEvaluate = false } = options;
+    const {
+      scope = "FULL_SHEET",
+      questionNumber = null,
+      reEvaluate = false,
+      answerKeyId = null,
+    } = options;
     const totalStart = Date.now();
     logger.info(
       `Starting AI Evaluation Pipeline run for answerSheetId = ${answerSheetId}, attempt = ${attemptNo}, scope = ${scope}...`
@@ -226,10 +241,21 @@ export class EvaluationPipelineService {
               evaluationStatus: status,
               evaluationProgress: progress,
               evaluationCurrentStep: currentStep,
+              submissionStatus: "Evaluating",
             },
           }
         );
         await Evaluation.updateOne({ _id: evaluationId }, { $set: { evaluationStatus: status } });
+        emitSubmissionUpdate({
+          type: "evaluation_progress",
+          answerSheetId: String(answerSheetId),
+          studentId: String(answerSheet.student || ""),
+          examId: String(answerSheet.exam || ""),
+          canonicalStatus: CANONICAL_STATUSES.EVALUATING,
+          evaluationStatus: status,
+          evaluationProgress: progress,
+          evaluationCurrentStep: currentStep,
+        });
       } catch (err) {
         logger.error(`Error updating evaluation progress: ${err.message}`);
       }
@@ -244,11 +270,13 @@ export class EvaluationPipelineService {
         throw new Error("EXAM_NOT_FOUND");
       }
 
-      const answerKey = await AnswerKey.findOne({
-        examId: exam._id,
-        isActive: true,
-        uploadStatus: "Approved",
-      });
+      const answerKey = answerKeyId
+        ? await AnswerKey.findOne({ _id: answerKeyId, examId: exam._id })
+        : await AnswerKey.findOne({
+            examId: exam._id,
+            isActive: true,
+            uploadStatus: "Approved",
+          });
       const hasExamModelAnswers = exam.questions?.some((q) => q.modelAnswer || q.evaluationConfig?.modelAnswer);
 
       if (!answerKey && !hasExamModelAnswers) {
@@ -296,7 +324,7 @@ export class EvaluationPipelineService {
       for (const examQuestion of targetQuestions) {
         questionIndex++;
         const questionId = examQuestion._id;
-        const maxMarks = examQuestion.maximumMarks || 10;
+        const maxMarks = Number(examQuestion.maximumMarks ?? examQuestion.marks ?? 10);
         const configVersion = examQuestion.evaluationConfig?.version || 1;
         const modelAnswer = examQuestion.evaluationConfig?.modelAnswer || examQuestion.modelAnswer || "";
         const rubricList = examQuestion.evaluationConfig?.rubric || examQuestion.rubric || [];
@@ -500,7 +528,28 @@ export class EvaluationPipelineService {
 
           const qEvalStart = Date.now();
           const llmStart = Date.now();
-          const llmResult = await llmProvider.evaluate(prompt, maxMarks);
+          const maxLlmRetries = Math.max(1, Number(env.AI?.MAX_RETRIES || 3));
+          let llmResult = null;
+          let lastLlmErr = null;
+          for (let llmAttempt = 1; llmAttempt <= maxLlmRetries; llmAttempt++) {
+            try {
+              llmResult = await llmProvider.evaluate(prompt, maxMarks);
+              lastLlmErr = null;
+              break;
+            } catch (llmErr) {
+              lastLlmErr = llmErr;
+              const msg = String(llmErr?.message || "");
+              const nonRetryable = /API key|unauthorized|invalid_api_key|authentication|401|403/i.test(msg);
+              if (nonRetryable || llmAttempt >= maxLlmRetries) {
+                throw llmErr;
+              }
+              logger.warn(
+                `[EvaluationPipeline] LLM attempt ${llmAttempt}/${maxLlmRetries} failed for Q${examQuestion.questionNumber}: ${msg}. Retrying...`
+              );
+              await new Promise((r) => setTimeout(r, llmAttempt * 1500));
+            }
+          }
+          if (!llmResult && lastLlmErr) throw lastLlmErr;
           const llmDuration = Date.now() - llmStart;
           totalLlmMs += llmDuration;
 
@@ -756,7 +805,7 @@ export class EvaluationPipelineService {
           );
           const prevRes = previousQuestionsMap.get(eq._id.toString());
 
-          if (newRes && newRes.errorMessage && prevRes && !prevRes.errorMessage) {
+          if (newRes && newRes.errorMessage && prevRes && !prevRes.errorMessage && !reEvaluate) {
             finalQuestionsList.push(prevRes);
           } else if (newRes) {
             finalQuestionsList.push(newRes);
@@ -879,17 +928,42 @@ export class EvaluationPipelineService {
       }
 
       if (finalStatus === "READY_FOR_FACULTY_REVIEW") {
-        answerSheet.submissionStatus = "Faculty Review";
+        answerSheet.submissionStatus = "Awaiting Faculty Review";
         answerSheet.reviewStatus = "READY_FOR_FACULTY_REVIEW";
         answerSheet.uploadStatus = "Evaluated";
       } else {
-        answerSheet.submissionStatus = "Pending AI Evaluation";
+        answerSheet.submissionStatus =
+          finalStatus === "EVALUATION_FAILED" ? "Evaluation Failed" : "Evaluation Completed";
         answerSheet.uploadStatus =
           finalStatus === "EVALUATION_FAILED" ? "Evaluation Failed" : "Partially Evaluated";
         answerSheet.evaluationError =
           finalStatus === "EVALUATION_FAILED" ? "All questions failed evaluation." : null;
       }
       await answerSheet.save();
+
+      await appendProcessingLog(answerSheetId, {
+        stage: "evaluation",
+        status: finalStatus === "EVALUATION_FAILED" ? "failed" : "completed",
+        message: `AI evaluation ${finalStatus} (${summary.totalAwardedMarks}/${summary.totalMaximumMarks}, ${percent}%)`,
+        attempt: attemptNo,
+      });
+
+      emitSubmissionUpdate({
+        type: finalStatus === "EVALUATION_FAILED" ? "evaluation_failed" : "evaluation_completed",
+        answerSheetId: String(answerSheetId),
+        studentId: String(answerSheet.student || ""),
+        examId: String(answerSheet.exam || ""),
+        canonicalStatus:
+          finalStatus === "EVALUATION_FAILED"
+            ? CANONICAL_STATUSES.EVALUATION_FAILED
+            : finalStatus === "READY_FOR_FACULTY_REVIEW"
+            ? CANONICAL_STATUSES.AWAITING_FACULTY_REVIEW
+            : CANONICAL_STATUSES.EVALUATION_COMPLETED,
+        evaluationStatus: finalStatus,
+        totalAwardedMarks: summary.totalAwardedMarks,
+        totalMaximumMarks: summary.totalMaximumMarks,
+        percentage: percent,
+      });
 
 
       logger.info(
@@ -921,9 +995,28 @@ export class EvaluationPipelineService {
             evaluationCurrentStep: "Pipeline crashed",
             evaluationError: err.message,
             evaluationCompletedAt: new Date(),
+            submissionStatus: "Evaluation Failed",
+            uploadStatus: "Evaluation Failed",
           },
         }
       );
+
+      await appendProcessingLog(answerSheetId, {
+        stage: "evaluation",
+        status: "failed",
+        message: err.message,
+        attempt: attemptNo,
+      });
+
+      emitSubmissionUpdate({
+        type: "evaluation_failed",
+        answerSheetId: String(answerSheetId),
+        studentId: String(answerSheet.student || ""),
+        examId: String(answerSheet.exam || ""),
+        canonicalStatus: CANONICAL_STATUSES.EVALUATION_FAILED,
+        evaluationStatus: "EVALUATION_FAILED",
+        errorMessage: err.message,
+      });
 
       await Evaluation.updateOne(
         { _id: evaluationId },

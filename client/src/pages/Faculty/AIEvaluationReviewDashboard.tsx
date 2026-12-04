@@ -8,6 +8,7 @@ import { useNotifications } from '../../context/NotificationContext';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import EmptyState from '../../components/ui/EmptyState';
 import { getErrorMessage } from '../../utils/fileDownload';
+import { useFacultyRealtimeUpdates } from '../../hooks/useFacultyRealtimeUpdates';
 
 const StrokeCanvasRenderer: React.FC<{ strokes: any[]; width?: number; height?: number }> = ({
   strokes,
@@ -501,6 +502,38 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
     });
   };
 
+  const handleRejectEvaluation = async () => {
+    const sheetId = detailData?.answerSheetId || selectedEvaluationId;
+    if (!sheetId) return;
+    setConfirmModal({
+      title: 'Reject Evaluation',
+      message: `Reject the AI evaluation for ${detailData?.student?.name || 'this student'} and flag it for manual review or re-evaluation?`,
+      badgeText: 'Status will become Awaiting Faculty Review (Rejected)',
+      badgeColor: 'bg-red-100 text-red-800',
+      onConfirm: async () => {
+        setConfirmModal(null);
+        setActionLoading(true);
+        setActionError(null);
+        setActionSuccess(null);
+        try {
+          await facultyService.rejectReview(sheetId, 'Rejected by faculty during review');
+          setActionSuccess('Evaluation rejected and flagged for revision/re-evaluation.');
+          if (selectedEvaluationId) {
+            const refreshed: any = await answerSheetService.getEvaluationDetail(selectedEvaluationId);
+            setDetailData(refreshed.data?.data || refreshed.data || refreshed);
+          }
+          if (selectedExamId) {
+            fetchDashboardData(selectedExamId);
+          }
+        } catch (err: any) {
+          setActionError(getErrorMessage(err, 'Failed to reject evaluation.'));
+        } finally {
+          setActionLoading(false);
+        }
+      },
+    });
+  };
+
   // Update Review Status
   const handleUpdateReviewStatus = async (newStatus: 'Reviewed' | 'Needs Attention') => {
     if (!selectedEvaluationId || !detailData) return;
@@ -523,9 +556,9 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
   // Filtering
   const filteredStudents = students.filter((s) => {
     const matchesSearch =
-      s.studentName.toLowerCase().includes(search.toLowerCase()) ||
-      s.enrollmentNumber.toLowerCase().includes(search.toLowerCase()) ||
-      s.studentId.toLowerCase().includes(search.toLowerCase());
+      (s.studentName || '').toLowerCase().includes(search.toLowerCase()) ||
+      (s.enrollmentNumber || '').toLowerCase().includes(search.toLowerCase()) ||
+      (s.studentId || '').toLowerCase().includes(search.toLowerCase());
 
     if (!matchesSearch) return false;
 
@@ -1533,14 +1566,24 @@ export const AIEvaluationReviewDashboard: React.FC = () => {
                         Student Evaluation Sealed & Finalized
                       </span>
                     ) : (
-                      <button
-                        disabled={actionLoading}
-                        onClick={handleFinalizeStudentEvaluation}
-                        className="px-5 py-2.5 bg-gradient-to-r from-primary to-blue-600 text-on-primary font-black text-xs rounded-xl shadow-md hover:opacity-95 transition-all flex items-center gap-2 active:scale-95 disabled:opacity-50"
-                      >
-                        <span className="material-symbols-outlined text-sm">task_alt</span>
-                        Finalize Student Evaluation
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          disabled={actionLoading}
+                          onClick={handleRejectEvaluation}
+                          className="px-4 py-2.5 border border-red-400/60 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 font-bold text-xs rounded-xl transition-all flex items-center gap-1.5 active:scale-95 disabled:opacity-50"
+                        >
+                          <span className="material-symbols-outlined text-sm">cancel</span>
+                          Reject
+                        </button>
+                        <button
+                          disabled={actionLoading}
+                          onClick={handleFinalizeStudentEvaluation}
+                          className="px-5 py-2.5 bg-gradient-to-r from-primary to-blue-600 text-on-primary font-black text-xs rounded-xl shadow-md hover:opacity-95 transition-all flex items-center gap-2 active:scale-95 disabled:opacity-50"
+                        >
+                          <span className="material-symbols-outlined text-sm">task_alt</span>
+                          Finalize Student Evaluation
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>

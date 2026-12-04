@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { facultyService } from '../../services/faculty.service';
@@ -7,6 +7,7 @@ import { Subject } from '../../types';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import { getErrorMessage } from '../../utils/fileDownload';
 import WorkAgentPanel from '../../components/WorkAgentPanel';
+import { useFacultyRealtimeUpdates } from '../../hooks/useFacultyRealtimeUpdates';
 
 export const FacultyDashboard: React.FC = () => {
   const { user } = useAuth();
@@ -24,38 +25,36 @@ export const FacultyDashboard: React.FC = () => {
       .catch(() => setSubjects([]));
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    const loadDashboard = async () => {
-      try {
-        setErrorRec('');
-        if (dashboardData) setRefreshing(true);
-        else setLoading(true);
-        const dash = await facultyService.getDashboardData(selectedSubId || undefined);
-        if (active) setDashboardData(dash);
-      } catch (err: any) {
-        if (!active) return;
-        console.error('Faculty Dashboard Data Retrieval Error:', err);
-        const status = err?.statusCode || err?.response?.status;
-        if (status === 401) {
-          setErrorRec('Authentication error. Session expired or invalid credentials.');
-        } else if (status === 403) {
-          setErrorRec('Access Denied. You do not have faculty authorization.');
-        } else {
-          setErrorRec(getErrorMessage(err, 'Failed to retrieve dashboard data from server.'));
-        }
-      } finally {
-        if (active) {
-          setLoading(false);
-          setRefreshing(false);
-        }
+  const loadDashboard = useCallback(async (silent = false) => {
+    try {
+      setErrorRec('');
+      if (silent) setRefreshing(true);
+      else setLoading(true);
+      const dash = await facultyService.getDashboardData(selectedSubId || undefined);
+      setDashboardData(dash);
+    } catch (err: any) {
+      console.error('Faculty Dashboard Data Retrieval Error:', err);
+      const status = err?.statusCode || err?.response?.status;
+      if (status === 401) {
+        setErrorRec('Authentication error. Session expired or invalid credentials.');
+      } else if (status === 403) {
+        setErrorRec('Access Denied. You do not have faculty authorization.');
+      } else if (!silent) {
+        setErrorRec(getErrorMessage(err, 'Failed to retrieve dashboard data from server.'));
       }
-    };
-    loadDashboard();
-    return () => {
-      active = false;
-    };
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
   }, [selectedSubId]);
+
+  useEffect(() => {
+    loadDashboard(Boolean(dashboardData));
+  }, [selectedSubId]);
+
+  useFacultyRealtimeUpdates(() => {
+    loadDashboard(true);
+  });
 
   if (loading) return <LoadingSpinner size="lg" className="py-20" />;
 
@@ -125,6 +124,30 @@ export const FacultyDashboard: React.FC = () => {
       )}
 
       <WorkAgentPanel />
+
+      {/* Live Automatic Evaluation Pipeline Counters */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+        <Link to="/faculty/evaluation-queue" className="glass-card p-4 rounded-2xl border border-outline-variant/25 bg-white dark:bg-surface-container hover:border-primary/40 transition-all">
+          <span className="text-[10px] font-bold text-outline uppercase tracking-wider">Pending Submissions</span>
+          <h3 className="text-2xl font-black text-slate-800 dark:text-on-surface mt-1 tabular-nums">{stats.pendingSubmissions ?? 0}</h3>
+        </Link>
+        <Link to="/faculty/evaluation-queue" className="glass-card p-4 rounded-2xl border border-outline-variant/25 bg-white dark:bg-surface-container hover:border-indigo-400 transition-all">
+          <span className="text-[10px] font-bold text-indigo-600 uppercase tracking-wider">Currently Processing</span>
+          <h3 className="text-2xl font-black text-indigo-600 mt-1 tabular-nums">{stats.currentlyProcessing ?? 0}</h3>
+        </Link>
+        <Link to="/faculty/evaluations?view=pending" className="glass-card p-4 rounded-2xl border border-outline-variant/25 bg-white dark:bg-surface-container hover:border-amber-400 transition-all">
+          <span className="text-[10px] font-bold text-amber-600 uppercase tracking-wider">Awaiting Faculty Review</span>
+          <h3 className="text-2xl font-black text-amber-600 mt-1 tabular-nums">{stats.awaitingFacultyReview ?? 0}</h3>
+        </Link>
+        <Link to="/faculty/evaluations" className="glass-card p-4 rounded-2xl border border-outline-variant/25 bg-white dark:bg-surface-container hover:border-emerald-400 transition-all">
+          <span className="text-[10px] font-bold text-emerald-600 uppercase tracking-wider">Approved Evaluations</span>
+          <h3 className="text-2xl font-black text-emerald-600 mt-1 tabular-nums">{stats.approvedEvaluations ?? 0}</h3>
+        </Link>
+        <Link to="/faculty/evaluation-queue" className="glass-card p-4 rounded-2xl border border-outline-variant/25 bg-white dark:bg-surface-container hover:border-red-400 transition-all">
+          <span className="text-[10px] font-bold text-red-600 uppercase tracking-wider">Failed Evaluations</span>
+          <h3 className="text-2xl font-black text-red-600 mt-1 tabular-nums">{stats.failedEvaluations ?? 0}</h3>
+        </Link>
+      </div>
 
       {Number(stats.failedEvaluations || 0) > 0 && (
         <div className="p-4 bg-amber-50 dark:bg-amber-950/20 border border-amber-300/60 dark:border-amber-700/40 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -322,14 +345,22 @@ export const FacultyDashboard: React.FC = () => {
                 {recentSubmissions.map((s: any) => (
                   <tr key={s._id} className="hover:bg-primary/5 transition-colors">
                     <td className="px-6 py-4">
-                      <span className="font-bold text-on-surface block">{s.student?.name || 'Student'}</span>
+                      <span className="font-bold text-on-surface block">
+                        {s.student?.name || 'Student'}
+                        {(s.enrollmentNumber || s.student?.rollNo) ? ` (${s.enrollmentNumber || s.student?.rollNo})` : ''}
+                      </span>
                       <span className="text-[10px] text-outline mt-0.5">{s.uploadedFileName || (s.submissionType === 'DIGITAL' ? 'Digital Answer Pad' : 'Uploaded Answer Sheet')}</span>
                     </td>
-                    <td className="px-6 py-4 font-semibold text-on-surface">{s.subject?.code || s.subject?.name || 'N/A'}</td>
+                    <td className="px-6 py-4 font-semibold text-on-surface">{s.exam?.title || s.subject?.code || s.subject?.name || 'N/A'}</td>
                     <td className="px-6 py-4">
                       <div className="flex items-center gap-1.5">
-                        <span className={`w-2 h-2 rounded-full ${s.submissionStatus === 'Faculty Review' || s.submissionStatus === 'Under Evaluation' ? 'bg-orange-500' : 'bg-green-500'}`} />
-                        <span className="font-semibold text-on-surface">{s.submissionStatus || s.processingStatus}</span>
+                        <span className={`w-2 h-2 rounded-full ${
+                          String(s.canonicalStatus || s.submissionStatus).includes('Failed') ? 'bg-red-500' :
+                          String(s.canonicalStatus || s.submissionStatus) === 'Approved' ? 'bg-emerald-500' :
+                          String(s.canonicalStatus || s.submissionStatus).includes('Review') ? 'bg-amber-500' :
+                          'bg-indigo-500'
+                        }`} />
+                        <span className="font-semibold text-on-surface">{s.canonicalStatus || s.submissionStatus || s.processingStatus}</span>
                       </div>
                     </td>
                     <td className="px-6 py-4 text-right">

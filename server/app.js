@@ -31,6 +31,7 @@ import improvementRoutes from "./src/routes/improvement.routes.js";
 import advancedAnalyticsRoutes from "./src/routes/advancedAnalytics.routes.js";
 import referenceAnswerRoutes from "./src/routes/referenceAnswer.routes.js";
 import calibrationRoutes from "./src/routes/calibration.routes.js";
+import aiAgentRoutes from "./src/routes/aiAgent.routes.js";
 import swaggerUi from "swagger-ui-express";
 import swaggerSpec from "./src/config/swagger.js";
 
@@ -260,6 +261,18 @@ app.get("/health", (req, res) => {
 app.get(["/api", "/api/v1"], (req, res) => {
   return sendSuccess(res, STATUS_CODES.OK, "AI Evaluation API is online.");
 });
+app.get(["/api/system/mode", "/api/v1/system/mode"], (req, res) => {
+  const isDemoMode = process.env.COMPETITION_DEMO_MODE === "true";
+  const hasLiveLlm = Boolean(
+    process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY !== "mock-api-key-for-development"
+  );
+  return sendSuccess(res, STATUS_CODES.OK, "System mode retrieved", {
+    demoMode: isDemoMode,
+    label: isDemoMode ? "DEMO MODE – PREPARED SAMPLE DATA" : "LIVE MODE",
+    ocrProvider: process.env.HWR_PROVIDER || "paddle",
+    llmMode: hasLiveLlm ? "live_openai" : isDemoMode ? "demo_prepared" : "unconfigured",
+  });
+});
 app.use("/api/auth", authRoutes);
 app.use("/api/v1/auth", authRoutes);
 
@@ -274,6 +287,7 @@ app.use(["/api/feedback", "/api/v1/feedback"], feedbackRoutes);
 app.use(["/api/notifications", "/api/v1/notifications"], notificationRoutes);
 
 app.use(["/api/student", "/api/v1/student"], studentRoutes);
+app.use(["/api/faculty/ai-agent", "/api/v1/faculty/ai-agent"], aiAgentRoutes);
 app.use(["/api/faculty", "/api/v1/faculty"], facultyRoutes);
 app.use(["/api/admin", "/api/v1/admin"], adminRoutes);
 app.use(["/api/ai", "/api/v1/ai"], aiRoutes);

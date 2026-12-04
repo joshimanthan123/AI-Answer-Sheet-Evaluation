@@ -7,10 +7,21 @@ const startServer = async () => {
     // 1. Establish database connection
     await connectDB();
 
-    // Recover persisted Faculty Work Agent runs after MongoDB is available.
-    const { resumeInterruptedWorkAgentRuns } = await import("./src/services/workAgent.service.js");
+    // Recover persisted Faculty Work Agent runs and start Automatic AI Evaluation Agent after MongoDB is available.
+    const { resumeInterruptedWorkAgentRuns, recoverAndStartAutoAgent } = await import("./src/services/workAgent.service.js");
     const recoveredRuns = await resumeInterruptedWorkAgentRuns();
     logger.info(`[WorkAgent] Startup recovery checked ${recoveredRuns} active run(s).`);
+    if (process.env.DISABLE_AUTO_AGENT !== "true") {
+      const autoRecovered = await recoverAndStartAutoAgent();
+      logger.info(`[AutoAgent] Automatic AI Evaluation Agent initialized (${autoRecovered} recovered/enqueued).`);
+    } else {
+      logger.info("[AutoAgent] Automatic background scan disabled (DISABLE_AUTO_AGENT=true).");
+    }
+
+    // Recover interrupted Faculty AI Agent module tasks after MongoDB is available.
+    const { recoverInterruptedAiAgentTasks } = await import("./src/services/aiAgent.service.js");
+    const aiAgentRecovered = await recoverInterruptedAiAgentTasks();
+    logger.info(`[AiAgent] Startup recovery checked ${aiAgentRecovered} pending/processing task(s).`);
 
     // 2. Start Express Listener on 0.0.0.0:3000
     const server = app.listen(env.PORT, "0.0.0.0", () => {

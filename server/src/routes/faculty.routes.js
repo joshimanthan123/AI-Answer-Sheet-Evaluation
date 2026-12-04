@@ -17,6 +17,7 @@ router.use(authMiddleware);
 router.use(authorize(ROLES.FACULTY, ROLES.ADMIN));
 
 // Autonomous Faculty Work Agent (all endpoints remain behind faculty/admin authorization).
+router.get("/events", facultyController.streamEvents);
 router.get("/work-agent/active", workAgentController.getActive);
 router.post("/work-agent/start", workAgentController.start);
 router.get("/work-agent/:runId", workAgentController.getRun);
@@ -41,6 +42,7 @@ router.patch("/answer-sheets/:id/review/comment", facultyController.addOverallCo
 router.post("/answer-sheets/:id/request-re-evaluation", facultyController.requestReEvaluation);
 router.post("/answer-sheets/:id/request-revision", facultyController.requestRevision);
 router.post("/answer-sheets/:id/approve-review", facultyController.approveReview);
+router.post("/answer-sheets/:id/reject-review", facultyController.rejectReview);
 router.post("/answer-sheets/:id/finalize", facultyController.finalizeStudentEvaluation);
 
 // Results Publication Endpoints

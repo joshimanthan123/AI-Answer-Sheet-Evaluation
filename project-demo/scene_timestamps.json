@@ -1,0 +1,98 @@
+{
+  "totalDurationSec": 302.45,
+  "scenes": [
+    {
+      "scene": "1. Faculty Login & Dashboard",
+      "startSec": 0.4,
+      "detail": "Dr. Aarav Sharma logs into Faculty Portal"
+    },
+    {
+      "scene": "2. Examination Selection & Answer-Sheet Dashboard",
+      "startSec": 27.6,
+      "detail": "Select CS301 Computer Networks exam to auto-load sheets and status counts"
+    },
+    {
+      "scene": "3. Answer Key & Multiple Previous-Year References",
+      "startSec": 61.84,
+      "detail": "Select model answer key and multi-select previous-year reference sheets"
+    },
+    {
+      "scene": "4. Evaluation Task Creation",
+      "startSec": 82.22,
+      "detail": "Create batch AI evaluation task for pending sheets"
+    },
+    {
+      "scene": "5. Handwritten OCR Processing",
+      "startSec": 96.58,
+      "detail": "Live PaddleOCR text extraction on handwritten PDF and extracted text inspection"
+    },
+    {
+      "scene": "6. AI-Based Answer Evaluation",
+      "startSec": 222.78,
+      "detail": "Question-wise marking, partial marks, and unanswered-question detection"
+    },
+    {
+      "scene": "7. Faculty Review & Final Approval",
+      "startSec": 228.52,
+      "detail": "Faculty reviews AI marks, applies adjustment, and approves final evaluation"
+    },
+    {
+      "scene": "8. Student Result Portal",
+      "startSec": 239.25,
+      "detail": "Student logs in to view published exam result and question-wise feedback"
+    },
+    {
+      "scene": "9. Admin Dashboard",
+      "startSec": 273.66,
+      "detail": "Admin monitors system users, registries, and audit logs"
+    }
+  ],
+  "testResults": [
+    {
+      "step": "Faculty Login & Demo Mode Banner",
+      "passed": true,
+      "detail": "Authenticated as Dr. Aarav Sharma with DEMO MODE banner"
+    },
+    {
+      "step": "Exam Selection Auto-loads Answer Sheets & Counts",
+      "passed": true,
+      "detail": "Auto-loaded 5 sheets + Total/Pending/Processing/Completed/Failed counts"
+    },
+    {
+      "step": "Model Answer Key & Multi-Select References",
+      "passed": true,
+      "detail": "Selected 5 configuration & reference options"
+    },
+    {
+      "step": "Evaluation Task Creation (Batch)",
+      "passed": true,
+      "detail": "POST /batch-evaluate -> HTTP 201"
+    },
+    {
+      "step": "Handwritten OCR Processing & Extracted Text Display",
+      "passed": true,
+      "detail": "Displayed OCR digitized text extracted from handwritten PDF"
+    },
+    {
+      "step": "AI Question-wise Marks, Partial Marks & Unanswered Detection",
+      "passed": true,
+      "detail": "Verified partial marks and unanswered Q4 detection on Rohan Verma"
+    },
+    {
+      "step": "Faculty Review & Final Approval",
+      "passed": true,
+      "detail": "Reviewed and finalized Aarav Patel evaluation"
+    },
+    {
+      "step": "Student Result Portal",
+      "passed": true,
+      "detail": "Priya Nair viewed published score, grade, and question-wise feedback"
+    },
+    {
+      "step": "Admin Dashboard, Users & Logs",
+      "passed": true,
+      "detail": "Verified Admin Dashboard, User Management, and Audit Logs"
+    }
+  ],
+  "rawVideoPath": "D:\\CE\\sem5\\SGP\\Ai based evaluation sheet\\project-demo\\raw\\page@8ed086d0fb8e642d3c46084c4f1ec848.webm"
+}

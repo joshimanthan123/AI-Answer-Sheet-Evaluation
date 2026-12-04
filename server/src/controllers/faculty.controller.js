@@ -311,6 +311,17 @@ export const approveReview = asyncHandler(async (req, res) => {
   return sendSuccess(res, STATUS_CODES.OK, "Evaluation progress approved successfully", result);
 });
 
+export const rejectReview = asyncHandler(async (req, res) => {
+  const { reason } = req.body || {};
+  const result = await facultyReviewService.rejectReview(req.params.id, reason, req.user._id);
+  return sendSuccess(res, STATUS_CODES.OK, "Evaluation review rejected", result);
+});
+
+export const streamEvents = asyncHandler(async (req, res) => {
+  const { registerSseClient } = await import("../services/realtimeEvents.service.js");
+  registerSseClient(req, res, req.user);
+});
+
 export const finalizeReview = asyncHandler(async (req, res) => {
   const result = await facultyReviewService.finalizeReview(req.params.id, req.user._id);
   return sendSuccess(res, STATUS_CODES.OK, "Evaluation score finalized and locked", result);
@@ -367,6 +378,8 @@ export default {
   requestReEvaluation,
   requestRevision,
   approveReview,
+  rejectReview,
+  streamEvents,
   finalizeReview,
   acceptAiQuestion,
   overrideQuestion,

@@ -3,6 +3,7 @@ import { Outlet, Link, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import ToastContainer from '../components/ui/Toast';
+import DemoModeBanner from '../components/DemoModeBanner';
 
 export const AdminLayout: React.FC = () => {
   const { user, logout } = useAuth();
@@ -141,6 +142,7 @@ export const AdminLayout: React.FC = () => {
 
         {/* Dynamic Page Viewport */}
         <main className="flex-grow p-6 max-w-7xl mx-auto w-full">
+          <DemoModeBanner />
           <Outlet />
         </main>
       </div>

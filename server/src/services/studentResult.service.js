@@ -37,9 +37,13 @@ export const getStudentResults = async (studentId, filters = {}) => {
     .populate("exam", "title examDate totalMarks")
     .populate("subject", "name code");
 
-  const data = [];
-  for (const as of sheets) {
-    const evaluation = await Evaluation.findOne({ answerSheet: as._id, isDeleted: false });
+  const evals = sheets.length > 0
+    ? await Evaluation.find({ answerSheet: { $in: sheets.map((s) => s._id) }, isDeleted: false }).lean()
+    : [];
+  const evalMap = new Map(evals.map((ev) => [String(ev.answerSheet), ev]));
+
+  const data = sheets.map((as) => {
+    const evaluation = evalMap.get(String(as._id));
     const totalFinalMarks =
       as.evaluationSummary?.totalAwardedMarks ?? evaluation?.obtainedMarks ?? 0;
     const maximumMarks =
@@ -49,7 +53,7 @@ export const getStudentResults = async (studentId, filters = {}) => {
       evaluation?.percentage ??
       (maximumMarks > 0 ? Number(((totalFinalMarks / maximumMarks) * 100).toFixed(1)) : 0);
 
-    data.push({
+    return {
       id: as._id,
       answerSheetId: as._id,
       evaluationId: evaluation?._id || as._id,
@@ -67,8 +71,8 @@ export const getStudentResults = async (studentId, filters = {}) => {
       grade: evaluation?.grade || (percentage >= 40 ? "P" : "F"),
       status: "approved",
       publishedAt: as.resultPublication?.publishedAt || as.updatedAt,
-    });
-  }
+    };
+  });
 
   return {
     data,

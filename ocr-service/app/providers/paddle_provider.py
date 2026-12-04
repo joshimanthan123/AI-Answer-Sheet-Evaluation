@@ -52,7 +52,6 @@ def _get_ocr_engine():
                 use_doc_unwarping=False,
                 use_textline_orientation=False,
                 lang=lang,
-                use_gpu=getattr(settings, "PADDLE_USE_GPU", False),
                 enable_mkldnn=False,
             )
         except (TypeError, ValueError):
@@ -82,6 +81,11 @@ class PaddleHWRProvider(IHWRProvider):
 
     def __init__(self):
         self.engine = None
+
+    def _get_ocr(self):
+        if self.engine is None:
+            self.engine = _get_ocr_engine()
+        return self.engine
 
     @staticmethod
     def _ensure_three_channel(image: np.ndarray) -> np.ndarray:

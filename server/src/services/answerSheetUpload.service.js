@@ -4,19 +4,40 @@ import Exam from "../models/Exam.js";
 import User from "../models/User.js";
 import ApiError from "../utils/ApiError.js";
 import { STATUS_CODES } from "../constants/statusCodes.js";
-import evaluationPipelineService from "./ai/evaluationPipeline.service.js";
-import { processAnswerSheetBackground } from "./answerSheet.service.js";
 import { getStudentEligibleSubjectIds } from "./studentExam.service.js";
+import { enqueueAutoEvaluation } from "./workAgent.service.js";
+import { emitSubmissionUpdate } from "./realtimeEvents.service.js";
+import { CANONICAL_STATUSES } from "../utils/submissionStatus.js";
 import logger from "../utils/logger.js";
 
 export class AnswerSheetUploadService {
   async uploadAnswerSheet(examId, file, userId) {
+    if (!file) {
+      throw new ApiError(STATUS_CODES.BAD_REQUEST, "Answer sheet file is required.");
+    }
+
+    const fileBuffer = file.buffer
+      ? file.buffer
+      : file.path && fs.existsSync(file.path)
+      ? fs.readFileSync(file.path)
+      : Buffer.alloc(0);
+
+    if (!fileBuffer || fileBuffer.length === 0) {
+      if (file.path && fs.existsSync(file.path)) {
+        try { fs.unlinkSync(file.path); } catch {}
+      }
+      throw new ApiError(
+        STATUS_CODES.BAD_REQUEST,
+        "Uploaded file is empty or incomplete. Incomplete uploads are not processed."
+      );
+    }
+
     const student = await User.findById(userId).lean();
     if (!student) {
       throw new ApiError(STATUS_CODES.NOT_FOUND, "Student not found");
     }
 
-    const exam = await Exam.findOne({ _id: examId, isDeleted: false });
+    const exam = await Exam.findOne({ _id: examId, isDeleted: false }).populate("subject", "faculty");
     if (!exam) {
       throw new ApiError(STATUS_CODES.NOT_FOUND, "Exam details not found");
     }
@@ -27,7 +48,7 @@ export class AnswerSheetUploadService {
     }
 
     const eligibleSubjectIds = await getStudentEligibleSubjectIds(student);
-    if (!eligibleSubjectIds.includes(exam.subject.toString())) {
+    if (!eligibleSubjectIds.includes(exam.subject?._id?.toString() || exam.subject.toString())) {
       throw new ApiError(STATUS_CODES.FORBIDDEN, "You are not eligible to access or submit to this exam");
     }
 
@@ -39,13 +60,29 @@ export class AnswerSheetUploadService {
 
     const isAlreadyFinalized = existingSheets.some(
       (s) =>
-        ["Published", "Faculty Review"].includes(s.submissionStatus) ||
+        ["Published", "Faculty Review", "Awaiting Faculty Review", "Approved"].includes(s.submissionStatus) ||
+        ["APPROVED", "FINALIZED", "RESULT_PUBLISHED"].includes(String(s.reviewStatus || "").toUpperCase()) ||
         s.resultPublication?.status === "RESULT_PUBLISHED"
     );
     if (isAlreadyFinalized) {
       throw new ApiError(
-        STATUS_CODES.FORBIDDEN,
+        STATUS_CODES.CONFLICT,
         "You have already submitted this exam and it is currently finalized or under faculty review."
+      );
+    }
+
+    const hasInFlightSubmission = existingSheets.some(
+      (s) =>
+        s.isFinalSubmission !== false &&
+        !["Failed", "OCR Failed", "Evaluation Failed"].includes(s.submissionStatus) &&
+        String(s.ocrStatus || "").toLowerCase() !== "failed" &&
+        String(s.processingStatus || "").toLowerCase() !== "failed" &&
+        String(s.evaluationStatus || "").toUpperCase() !== "EVALUATION_FAILED"
+    );
+    if (hasInFlightSubmission) {
+      throw new ApiError(
+        STATUS_CODES.CONFLICT,
+        "A submission for this exam is already submitted or being processed. Duplicate submissions are prevented."
       );
     }
 
@@ -76,10 +113,15 @@ export class AnswerSheetUploadService {
         ]
       : [];
 
+    const subjectId = exam.subject?._id || exam.subject;
+    const facultyId = exam.createdBy || exam.subject?.faculty || null;
+
     const answerSheet = await AnswerSheet.create({
       student: userId,
       exam: examId,
-      subject: exam.subject,
+      subject: subjectId,
+      facultyId,
+      studentIdentifier: student.rollNo || student.enrollmentNumber || "",
       submissionType: "UPLOAD",
       uploadedFileName: file.originalname,
       uploadedFileUrl: fileUrl,
@@ -87,48 +129,44 @@ export class AnswerSheetUploadService {
       originalImageReference: fileUrl,
       ocrProvider: defaultProvider,
       fileType: file.mimetype,
-      fileSize: file.size,
+      fileSize: file.size || fileBuffer.length,
       pages: initialPages,
       uploadStatus: "Uploaded",
-      processingStatus: "processing",
-      ocrStatus: "processing",
+      processingStatus: "uploaded",
+      ocrStatus: "pending",
+      evaluationStatus: "READY_FOR_EVALUATION",
       attemptNo,
       isFinalSubmission: true,
-      submissionStatus: "Pending AI Evaluation",
+      submissionStatus: "Submitted",
       submittedAt: new Date(),
+      processingLogs: [
+        {
+          timestamp: new Date(),
+          stage: "submission",
+          status: "submitted",
+          message: `Student uploaded answer sheet "${file.originalname}" (${fileBuffer.length} bytes)`,
+          attempt: 1,
+        },
+      ],
       createdBy: userId,
       updatedBy: userId,
     });
 
-    const fileBuffer = file.buffer
-      ? file.buffer
-      : file.path && fs.existsSync(file.path)
-      ? fs.readFileSync(file.path)
-      : Buffer.alloc(0);
-
     logger.info(
-      `[Pipeline][Upload] Created AnswerSheet ${answerSheet._id} (file="${file.originalname}", url="${fileUrl}", mime="${file.mimetype}", bytes=${fileBuffer.length}, provider="${defaultProvider}")`
+      `[Pipeline][Upload] Persisted AnswerSheet ${answerSheet._id} (file="${file.originalname}", url="${fileUrl}", mime="${file.mimetype}", bytes=${fileBuffer.length}, provider="${defaultProvider}")`
     );
 
-    // Run 300 DPI PDF/Image OCR + Question Segmentation before queueing AI evaluation
-    const ocrPromise = processAnswerSheetBackground(
-      answerSheet._id,
-      fileBuffer,
-      file.mimetype || "application/pdf",
-      file.originalname || "answer_sheet.pdf",
-      examId,
-      userId,
-      userId
-    ).catch((err) => {
-      logger.error(
-        `[Pipeline][Upload] Failed to run OCR background pipeline for uploaded answer sheet ${answerSheet._id}: ${err.message}`
-      );
+    emitSubmissionUpdate({
+      type: "submission_created",
+      answerSheetId: String(answerSheet._id),
+      studentId: String(userId),
+      examId: String(examId),
+      canonicalStatus: CANONICAL_STATUSES.SUBMITTED,
+      submissionStatus: "Submitted",
     });
 
-    await Promise.race([
-      ocrPromise,
-      new Promise((resolve) => setTimeout(resolve, 2500)),
-    ]);
+    // Trigger Automatic AI Evaluation Agent AFTER successful MongoDB persistence
+    enqueueAutoEvaluation(answerSheet._id);
 
     const updatedSheet = await AnswerSheet.findById(answerSheet._id);
     return updatedSheet || answerSheet;

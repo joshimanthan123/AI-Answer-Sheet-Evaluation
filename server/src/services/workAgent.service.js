@@ -2,8 +2,11 @@ import mongoose from "mongoose";
 import AnswerSheet from "../models/AnswerSheet.js";
 import WorkAgentRun from "../models/WorkAgentRun.js";
 import WorkAgentTask from "../models/WorkAgentTask.js";
-import answerSheetService from "./answerSheet.service.js";
+import answerSheetService, { processAnswerSheetBackground } from "./answerSheet.service.js";
 import evaluationPipelineService from "./ai/evaluationPipeline.service.js";
+import { processDigitalExamHWRBackground } from "./studentExam.service.js";
+import { emitSubmissionUpdate } from "./realtimeEvents.service.js";
+import { appendProcessingLog, CANONICAL_STATUSES } from "../utils/submissionStatus.js";
 import { getFacultyAccessibleExamAndSubjectIds } from "../utils/facultyAccess.js";
 import logger from "../utils/logger.js";
 
@@ -394,4 +397,421 @@ export async function cancelWorkAgent(runId, user) {
   if (!run) return null;
   await WorkAgentTask.updateMany({ runId, status: "pending" }, { $set: { status: "cancelled" } });
   return run.toObject();
+}
+
+// ============================================================================
+// AUTOMATIC AI EVALUATION AGENT (Event-driven + Periodic Scanner + Crash Recovery)
+// ============================================================================
+
+const AUTO_QUEUE = [];
+const AUTO_QUEUED_IDS = new Set();
+const AUTO_ACTIVE_IDS = new Set();
+const MAX_CONCURRENT_AUTO_JOBS = 2;
+const MAX_AUTO_ATTEMPTS = 3;
+const AUTO_LOCK_STALE_MS = 10 * 60 * 1000;
+let autoScannerTimer = null;
+let autoAgentStarted = false;
+
+const NON_RETRYABLE_AUTO_ERRORS =
+  /ANSWER_SHEET_NOT_FOUND|EXAM_NOT_FOUND|ANSWER_KEY_NOT_FOUND|INVALID_MAX_MARKS|NO_DIGITAL_ANSWERS|InvalidSignatureException|ExpiredToken|UnrecognizedClientException|InvalidClientTokenId|API key|invalid_api_key|Uploaded file bytes are empty/i;
+
+function isTerminalSheet(sheet) {
+  if (!sheet || sheet.isDeleted) return true;
+  if (sheet.isFinalSubmission === false) return true;
+  if (["Draft", "Started", "Auto Saving"].includes(sheet.submissionStatus)) return true;
+  const reviewUpper = String(sheet.reviewStatus || "").toUpperCase();
+  const evalUpper = String(sheet.evaluationStatus || "").toUpperCase();
+  if (
+    ["APPROVED", "FINALIZED", "RESULT_PUBLISHED", "RESULT_UNPUBLISHED"].includes(reviewUpper) ||
+    ["FINALIZED", "PUBLISHED", "APPROVED"].includes(evalUpper) ||
+    sheet.submissionStatus === "Published"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function processSingleSubmissionAuto(sheetIdStr) {
+  const workerId = `auto-agent-${process.pid}-${Date.now()}`;
+  const now = new Date();
+  const staleCutoff = new Date(now.getTime() - AUTO_LOCK_STALE_MS);
+
+  // Atomic per-submission lock so a submission is never evaluated by two workers at once
+  const lockedSheet = await AnswerSheet.findOneAndUpdate(
+    {
+      _id: sheetIdStr,
+      isDeleted: false,
+      isFinalSubmission: { $ne: false },
+      submissionStatus: { $nin: ["Draft", "Started", "Auto Saving"] },
+      $and: [
+        {
+          $or: [
+            { "agentLock.lockedAt": null },
+            { "agentLock.lockedAt": { $exists: false } },
+            { "agentLock.lockedAt": { $lt: staleCutoff } },
+          ],
+        },
+        {
+          $or: [
+            { "agentLock.nextRetryAt": null },
+            { "agentLock.nextRetryAt": { $exists: false } },
+            { "agentLock.nextRetryAt": { $lte: now } },
+          ],
+        },
+      ],
+    },
+    {
+      $set: {
+        "agentLock.lockedBy": workerId,
+        "agentLock.lockedAt": now,
+        "agentLock.lastAttemptAt": now,
+        "agentLock.nextRetryAt": null,
+      },
+      $inc: { "agentLock.attempts": 1 },
+    },
+    { new: true }
+  );
+
+  if (!lockedSheet) {
+    return;
+  }
+
+  const attemptNo = lockedSheet.agentLock?.attempts || 1;
+  try {
+    if (isTerminalSheet(lockedSheet)) {
+      return;
+    }
+
+    await appendProcessingLog(lockedSheet._id, {
+      stage: "agent",
+      status: "started",
+      message: `Automatic Evaluation Agent picked up submission (attempt #${attemptNo})`,
+      attempt: attemptNo,
+    });
+
+    // STAGE 1: OCR (if not already completed)
+    if (!OCR_DONE.has(lockedSheet.ocrStatus)) {
+      const currentOcr = String(lockedSheet.ocrStatus || "").toLowerCase();
+      if (currentOcr === "failed" && attemptNo > MAX_AUTO_ATTEMPTS) {
+        return;
+      }
+
+      if (lockedSheet.submissionType === "DIGITAL") {
+        await processDigitalExamHWRBackground(
+          lockedSheet._id,
+          lockedSheet.student,
+          lockedSheet.createdBy || lockedSheet.student
+        );
+      } else {
+        await processAnswerSheetBackground(
+          lockedSheet._id,
+          null,
+          lockedSheet.fileType || "application/pdf",
+          lockedSheet.uploadedFileName || "answer_sheet.pdf",
+          lockedSheet.exam,
+          lockedSheet.student,
+          lockedSheet.createdBy || lockedSheet.student,
+          { skipAutoEvalQueue: true }
+        );
+      }
+    }
+
+    // Reload after OCR
+    const afterOcr = await AnswerSheet.findById(lockedSheet._id).lean();
+    if (!afterOcr || afterOcr.isDeleted) return;
+
+    if (
+      String(afterOcr.ocrStatus || "").toLowerCase() === "failed" ||
+      String(afterOcr.processingStatus || "").toLowerCase() === "failed"
+    ) {
+      const errMsg = afterOcr.errorMessage || "OCR extraction failed";
+      const retryable = !NON_RETRYABLE_AUTO_ERRORS.test(errMsg) && attemptNo < MAX_AUTO_ATTEMPTS;
+      if (retryable) {
+        const backoffMs = attemptNo * 5000;
+        await AnswerSheet.updateOne(
+          { _id: afterOcr._id },
+          { $set: { "agentLock.nextRetryAt": new Date(Date.now() + backoffMs) } }
+        );
+        await appendProcessingLog(afterOcr._id, {
+          stage: "agent",
+          status: "retry_scheduled",
+          message: `OCR failed (${errMsg}); retry scheduled in ${backoffMs / 1000}s`,
+          attempt: attemptNo,
+        });
+      }
+      return;
+    }
+
+    // STAGE 2: AI EVALUATION (if OCR succeeded and evaluation not yet completed)
+    const evalStatus = String(afterOcr.evaluationStatus || "");
+    if (EVALUATION_DONE.has(evalStatus)) {
+      return;
+    }
+
+    if (!EVALUATION_ACTIVE.has(evalStatus)) {
+      try {
+        await evaluationPipelineService.queueEvaluation(
+          afterOcr._id,
+          afterOcr.facultyId || afterOcr.createdBy || afterOcr.student
+        );
+      } catch (err) {
+        const msg = String(err?.message || err);
+        if (msg.includes("ANSWER_KEY_NOT_FOUND")) {
+          await AnswerSheet.updateOne(
+            { _id: afterOcr._id },
+            {
+              $set: {
+                evaluationStatus: "AWAITING_ANSWER_KEY",
+                evaluationCurrentStep: "Waiting for an approved answer key",
+                uploadStatus: "Awaiting Answer Key",
+              },
+            }
+          );
+          await appendProcessingLog(afterOcr._id, {
+            stage: "evaluation",
+            status: "deferred",
+            message: "Deferred: no approved answer key configured yet for this exam",
+            attempt: attemptNo,
+          });
+          return;
+        }
+        if (!msg.includes("EVALUATION_ALREADY_RUNNING")) {
+          throw err;
+        }
+      }
+    }
+
+    // Wait for evaluationPipelineService background run to finish (up to 5 minutes)
+    const evalWaitStart = Date.now();
+    while (Date.now() - evalWaitStart < 5 * 60 * 1000) {
+      await sleep(1000);
+      const latest = await AnswerSheet.findById(afterOcr._id)
+        .select("evaluationStatus evaluationError submissionStatus")
+        .lean();
+      if (!latest) break;
+      const st = String(latest.evaluationStatus || "");
+      if (EVALUATION_DONE.has(st)) {
+        break;
+      }
+      if (["EVALUATION_FAILED", "FAILED", "failed"].includes(st)) {
+        const errMsg = latest.evaluationError || "AI evaluation failed";
+        const retryable = !NON_RETRYABLE_AUTO_ERRORS.test(errMsg) && attemptNo < MAX_AUTO_ATTEMPTS;
+        if (retryable) {
+          const backoffMs = attemptNo * 5000;
+          await AnswerSheet.updateOne(
+            { _id: afterOcr._id },
+            { $set: { "agentLock.nextRetryAt": new Date(Date.now() + backoffMs) } }
+          );
+          await appendProcessingLog(afterOcr._id, {
+            stage: "agent",
+            status: "retry_scheduled",
+            message: `Evaluation failed (${errMsg}); retry scheduled in ${backoffMs / 1000}s`,
+            attempt: attemptNo,
+          });
+        }
+        break;
+      }
+    }
+  } catch (err) {
+    logger.error(`[AutoAgent] Error processing AnswerSheet ${sheetIdStr}: ${err.message}`);
+    const retryable = !NON_RETRYABLE_AUTO_ERRORS.test(String(err.message || "")) && attemptNo < MAX_AUTO_ATTEMPTS;
+    const backoffMs = attemptNo * 5000;
+    await AnswerSheet.updateOne(
+      { _id: sheetIdStr },
+      {
+        $set: retryable
+          ? { "agentLock.nextRetryAt": new Date(Date.now() + backoffMs) }
+          : {
+              evaluationStatus: "EVALUATION_FAILED",
+              evaluationError: err.message,
+              submissionStatus: "Evaluation Failed",
+              uploadStatus: "Evaluation Failed",
+            },
+      }
+    ).catch(() => {});
+    await appendProcessingLog(sheetIdStr, {
+      stage: "agent",
+      status: retryable ? "retry_scheduled" : "failed",
+      message: err.message,
+      attempt: attemptNo,
+    });
+    if (!retryable) {
+      emitSubmissionUpdate({
+        type: "evaluation_failed",
+        answerSheetId: String(sheetIdStr),
+        canonicalStatus: CANONICAL_STATUSES.EVALUATION_FAILED,
+        errorMessage: err.message,
+      });
+    }
+  } finally {
+    await AnswerSheet.updateOne(
+      { _id: sheetIdStr, "agentLock.lockedBy": workerId },
+      { $set: { "agentLock.lockedBy": null, "agentLock.lockedAt": null } }
+    ).catch(() => {});
+  }
+}
+
+function drainAutoAgentQueue() {
+  while (AUTO_ACTIVE_IDS.size < MAX_CONCURRENT_AUTO_JOBS && AUTO_QUEUE.length > 0) {
+    const nextId = AUTO_QUEUE.shift();
+    AUTO_QUEUED_IDS.delete(nextId);
+    if (!nextId || AUTO_ACTIVE_IDS.has(nextId)) continue;
+
+    AUTO_ACTIVE_IDS.add(nextId);
+    setImmediate(() => {
+      processSingleSubmissionAuto(nextId)
+        .catch((err) => logger.error(`[AutoAgent] Worker uncaught error for ${nextId}: ${err.message}`))
+        .finally(() => {
+          AUTO_ACTIVE_IDS.delete(nextId);
+          if (AUTO_QUEUE.length > 0) drainAutoAgentQueue();
+        });
+    });
+  }
+}
+
+export function enqueueAutoEvaluation(answerSheetId) {
+  const idStr = idString(answerSheetId);
+  if (!idStr) return false;
+  if (AUTO_QUEUED_IDS.has(idStr) || AUTO_ACTIVE_IDS.has(idStr)) {
+    return false;
+  }
+  AUTO_QUEUED_IDS.add(idStr);
+  AUTO_QUEUE.push(idStr);
+  drainAutoAgentQueue();
+  return true;
+}
+
+export async function scanAndEnqueueEligibleSheets() {
+  if (mongoose.connection.readyState !== 1) return 0;
+  const now = new Date();
+  const staleCutoff = new Date(now.getTime() - AUTO_LOCK_STALE_MS);
+
+  const candidates = await AnswerSheet.find({
+    isDeleted: false,
+    isFinalSubmission: { $ne: false },
+    submissionStatus: { $nin: ["Draft", "Started", "Auto Saving", "Published"] },
+    reviewStatus: { $nin: ["APPROVED", "FINALIZED", "RESULT_PUBLISHED", "RESULT_UNPUBLISHED"] },
+    evaluationStatus: {
+      $nin: [
+        "READY_FOR_FACULTY_REVIEW",
+        "AI_COMPLETED",
+        "AI_EVALUATED",
+        "EVALUATION_COMPLETED",
+        "PARTIALLY_EVALUATED",
+        "FINALIZED",
+        "PUBLISHED",
+        "AWAITING_ANSWER_KEY",
+      ],
+    },
+    $and: [
+      {
+        $or: [
+          { "agentLock.lockedAt": null },
+          { "agentLock.lockedAt": { $exists: false } },
+          { "agentLock.lockedAt": { $lt: staleCutoff } },
+        ],
+      },
+      {
+        $or: [
+          { "agentLock.nextRetryAt": null },
+          { "agentLock.nextRetryAt": { $exists: false } },
+          { "agentLock.nextRetryAt": { $lte: now } },
+        ],
+      },
+      {
+        $or: [
+          { "agentLock.attempts": { $exists: false } },
+          { "agentLock.attempts": { $lt: MAX_AUTO_ATTEMPTS } },
+        ],
+      },
+    ],
+  })
+    .select("_id ocrStatus processingStatus evaluationStatus")
+    .sort({ submittedAt: 1, createdAt: 1 })
+    .limit(25)
+    .lean();
+
+  let enqueued = 0;
+  for (const sheet of candidates) {
+    // Skip terminal OCR failures that already exhausted retries
+    if (String(sheet.ocrStatus || "").toLowerCase() === "failed" && String(sheet.evaluationStatus || "") === "READY_FOR_EVALUATION") {
+      // Only retry if nextRetryAt was scheduled
+      continue;
+    }
+    if (enqueueAutoEvaluation(sheet._id)) {
+      enqueued++;
+    }
+  }
+  return enqueued;
+}
+
+export async function recoverAndStartAutoAgent() {
+  if (mongoose.connection.readyState !== 1) return 0;
+
+  // 1. Recover any jobs that were mid-OCR or mid-evaluation when the server stopped
+  const ocrInterrupted = await AnswerSheet.updateMany(
+    {
+      isDeleted: false,
+      $or: [{ ocrStatus: "processing" }, { processingStatus: "processing" }],
+    },
+    {
+      $set: {
+        ocrStatus: "pending",
+        processingStatus: "uploaded",
+        submissionStatus: "Pending",
+        "agentLock.lockedBy": null,
+        "agentLock.lockedAt": null,
+      },
+    }
+  );
+
+  const evalInterrupted = await AnswerSheet.updateMany(
+    {
+      isDeleted: false,
+      evaluationStatus: { $in: Array.from(EVALUATION_ACTIVE) },
+    },
+    {
+      $set: {
+        evaluationStatus: "READY_FOR_EVALUATION",
+        evaluationStartedAt: null,
+        evaluationCurrentStep: "Recovered after server restart",
+        "agentLock.lockedBy": null,
+        "agentLock.lockedAt": null,
+      },
+    }
+  );
+
+  const recoveredCount = (ocrInterrupted.modifiedCount || 0) + (evalInterrupted.modifiedCount || 0);
+  if (recoveredCount > 0) {
+    logger.info(`[AutoAgent] Recovered ${recoveredCount} interrupted submission(s) after server restart.`);
+  }
+
+  // 2. Scan and enqueue all eligible pending submissions
+  const enqueued = await scanAndEnqueueEligibleSheets();
+  logger.info(`[AutoAgent] Startup scan enqueued ${enqueued} pending submission(s).`);
+
+  // 3. Start periodic scanner if not already running
+  if (!autoAgentStarted) {
+    autoAgentStarted = true;
+    autoScannerTimer = setInterval(() => {
+      scanAndEnqueueEligibleSheets().catch((err) =>
+        logger.warn(`[AutoAgent] Periodic scan warning: ${err.message}`)
+      );
+    }, 15000);
+    if (typeof autoScannerTimer.unref === "function") {
+      autoScannerTimer.unref();
+    }
+  }
+
+  return recoveredCount + enqueued;
+}
+
+export function getAutoAgentStatus() {
+  return {
+    started: autoAgentStarted,
+    queuedCount: AUTO_QUEUE.length,
+    activeCount: AUTO_ACTIVE_IDS.size,
+    activeIds: Array.from(AUTO_ACTIVE_IDS),
+    maxConcurrency: MAX_CONCURRENT_AUTO_JOBS,
+  };
 }

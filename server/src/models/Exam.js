@@ -299,6 +299,10 @@ const examSchema = new mongoose.Schema(
   }
 );
 
+examSchema.index({ createdBy: 1, isDeleted: 1 });
+examSchema.index({ subject: 1, isDeleted: 1, examStatus: 1 });
+examSchema.index({ isPublished: 1, examStatus: 1, isDeleted: 1 });
+
 examSchema.pre("save", function (next) {
   if (this.examStatus === "Published" || this.examStatus === "Active" || this.examStatus === "Completed") {
     this.isPublished = true;

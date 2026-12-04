@@ -47,12 +47,17 @@ export const getPublishableResults = async (filters = {}, userId) => {
     .skip(skip)
     .limit(limit)
     .populate("student", "name email rollNo department")
-    .populate("exam", "title totalMarks");
+    .populate("exam", "title totalMarks")
+    .lean();
 
-  const data = [];
-  for (const as of sheets) {
-    const evaluation = await Evaluation.findOne({ answerSheet: as._id, isDeleted: false });
-    data.push({
+  const evals = sheets.length > 0
+    ? await Evaluation.find({ answerSheet: { $in: sheets.map((s) => s._id) }, isDeleted: false }).lean()
+    : [];
+  const evalMap = new Map(evals.map((ev) => [String(ev.answerSheet), ev]));
+
+  const data = sheets.map((as) => {
+    const evaluation = evalMap.get(String(as._id));
+    return {
       answerSheetId: as._id,
       student: as.student
         ? {
@@ -77,8 +82,8 @@ export const getPublishableResults = async (filters = {}, userId) => {
       percentage: as.evaluationSummary?.percentage || evaluation?.percentage || 0,
       grade: evaluation?.grade || "F",
       finalizedAt: as.finalizedAt || as.updatedAt,
-    });
-  }
+    };
+  });
 
   return {
     data,
@@ -124,12 +129,17 @@ export const getPublishedResults = async (filters = {}, userId) => {
     .skip(skip)
     .limit(limit)
     .populate("student", "name email rollNo department")
-    .populate("exam", "title totalMarks");
+    .populate("exam", "title totalMarks")
+    .lean();
 
-  const data = [];
-  for (const as of sheets) {
-    const evaluation = await Evaluation.findOne({ answerSheet: as._id, isDeleted: false });
-    data.push({
+  const pubEvals = sheets.length > 0
+    ? await Evaluation.find({ answerSheet: { $in: sheets.map((s) => s._id) }, isDeleted: false }).lean()
+    : [];
+  const pubEvalMap = new Map(pubEvals.map((ev) => [String(ev.answerSheet), ev]));
+
+  const data = sheets.map((as) => {
+    const evaluation = pubEvalMap.get(String(as._id));
+    return {
       answerSheetId: as._id,
       student: as.student
         ? {
@@ -155,8 +165,8 @@ export const getPublishedResults = async (filters = {}, userId) => {
       grade: evaluation?.grade || "F",
       publishedAt: as.resultPublication?.publishedAt,
       publishedBy: as.resultPublication?.publishedBy,
-    });
-  }
+    };
+  });
 
   return {
     data,

@@ -94,7 +94,9 @@ export const FacultyManualEvaluation: React.FC = () => {
 
         if (evalObj && evalObj.questions) {
           const resolvedQuestions = evalObj.questions.map((q: any) => {
-            const matchQ = examObj.questions.find((eq: any) => eq._id.toString() === q.questionId.toString());
+            const matchQ = examObj.questions.find(
+              (eq: any) => (eq._id || eq.id)?.toString() === q.questionId?.toString()
+            );
             return {
               ...q,
               questionNumber: matchQ ? matchQ.questionNumber : undefined,

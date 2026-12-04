@@ -15,6 +15,14 @@ from app.services.hwr_postprocessor import postprocess_hwr_text, contextual_corr
 from app.utils.image_utils import validate_image, ensure_bgr_image
 
 logger = logging.getLogger(__name__)
+_TEXTRACT_AUTH_FAILED_REASON: Optional[str] = None
+_TEXTRACT_AUTH_ERROR_MARKERS = (
+    "ExpiredTokenException",
+    "UnrecognizedClientException",
+    "InvalidSignatureException",
+    "InvalidClientTokenId",
+    "credentials are not configured",
+)
 
 _LOW_CONFIDENCE_LINE_THRESHOLD = 0.78
 
@@ -219,14 +227,48 @@ class HandwritingRecognitionService:
             provider_override or provider_name or settings.HWR_PROVIDER or "textract"
         ).lower().strip()
 
+        global _TEXTRACT_AUTH_FAILED_REASON
         try:
-            provider = cls.get_provider(resolved_provider_name)
-            logger.info(
-                "Starting HWR recognition on page %d using provider '%s'...",
-                page_num,
-                provider.__class__.__name__,
-            )
-            result = provider.recognize(img_ready, page_num=page_num)
+            if (
+                resolved_provider_name in ("textract", "hybrid")
+                and _TEXTRACT_AUTH_FAILED_REASON is not None
+                and not provider_override
+            ):
+                logger.warning(
+                    "Skipping Textract on page %d (%s); using PaddleOCR fallback.",
+                    page_num,
+                    _TEXTRACT_AUTH_FAILED_REASON,
+                )
+                provider = cls.get_provider("paddle")
+                result = provider.recognize(img_ready, page_num=page_num)
+            else:
+                provider = cls.get_provider(resolved_provider_name)
+                logger.info(
+                    "Starting HWR recognition on page %d using provider '%s'...",
+                    page_num,
+                    provider.__class__.__name__,
+                )
+                try:
+                    result = provider.recognize(img_ready, page_num=page_num)
+                except TextractProviderError as pe:
+                    err_str = str(pe)
+                    is_auth_err = any(m in err_str for m in _TEXTRACT_AUTH_ERROR_MARKERS)
+                    if is_auth_err:
+                        _TEXTRACT_AUTH_FAILED_REASON = err_str.split("[")[0].strip()
+                    if resolved_provider_name in ("textract", "hybrid") and not provider_override:
+                        logger.warning(
+                            "Textract failed on page %d (%s); falling back to PaddleOCR.",
+                            page_num,
+                            err_str,
+                        )
+                        fallback_provider = cls.get_provider("paddle")
+                        result = fallback_provider.recognize(img_ready, page_num=page_num)
+                        if result.metadata is None:
+                            result.metadata = {}
+                        result.metadata["fallback_from"] = "textract"
+                        result.metadata["fallback_reason"] = err_str
+                    else:
+                        raise
 
             # Hybrid OCR verification with secondary PaddleOCR when primary is Textract
             # and confidence is below threshold or uncertain words exist

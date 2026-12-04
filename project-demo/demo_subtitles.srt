@@ -1,0 +1,48 @@
+1
+00:00:00,500 --> 00:00:12,000
+Logging into the Faculty Portal as Dr. Aarav Sharma.
+
+2
+00:00:12,500 --> 00:00:27,000
+Faculty Dashboard showing pipeline stats and the DEMO MODE indicator.
+
+3
+00:00:27,600 --> 00:00:44,000
+Opening AI Evaluation Agent and selecting CS301 Computer Networks.
+
+4
+00:00:44,500 --> 00:01:01,000
+All 5 exam answer sheets and status counts load automatically.
+
+5
+00:01:01,800 --> 00:01:21,500
+Selecting the Model Answer Key and multiple Previous-Year Reference sheets.
+
+6
+00:01:22,200 --> 00:01:36,000
+Creating the batch AI evaluation task for pending submissions.
+
+7
+00:01:36,600 --> 00:02:30,000
+Running live PaddleOCR on Diya Mehta's handwritten PDF answer sheet.
+
+8
+00:02:30,500 --> 00:03:42,000
+Inspecting extracted handwritten text and OCR digitization results.
+
+9
+00:03:42,800 --> 00:03:48,500
+AI evaluation: rubric partial marks and unanswered-question detection.
+
+10
+00:03:48,600 --> 00:03:59,000
+Faculty review, mark verification, and final evaluation approval.
+
+11
+00:03:59,300 --> 00:04:33,000
+Student Result Portal: Priya Nair views her published marks and feedback.
+
+12
+00:04:33,700 --> 00:05:02,000
+Admin Portal: User Management and System Audit Logs from MongoDB.
+

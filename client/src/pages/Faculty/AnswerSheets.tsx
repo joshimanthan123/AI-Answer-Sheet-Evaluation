@@ -6,6 +6,7 @@ import answerSheetService from '../../services/answerSheet.service';
 import evaluationService from '../../services/evaluation.service';
 import { examService, Exam } from '../../services/exam.service';
 import { getErrorMessage } from '../../utils/fileDownload';
+import { useFacultyRealtimeUpdates } from '../../hooks/useFacultyRealtimeUpdates';
 
 interface AnswerSheet {
   _id: string;
@@ -85,6 +86,12 @@ export const AnswerSheets: React.FC = () => {
       if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
     };
   }, [examId]);
+
+  useFacultyRealtimeUpdates((evt) => {
+    if (!evt.examId || !examId || evt.examId === examId) {
+      fetchSheetsSilent();
+    }
+  });
 
   // Start polling if any sheets are in progress or evaluating
   useEffect(() => {

@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useNotifications } from '../context/NotificationContext';
 import ToastContainer from '../components/ui/Toast';
+import DemoModeBanner from '../components/DemoModeBanner';
 
 export const FacultyLayout: React.FC = () => {
   const { user, logout } = useAuth();
@@ -36,7 +37,8 @@ export const FacultyLayout: React.FC = () => {
         { name: 'Evaluation Queue', path: '/faculty/evaluation-queue', icon: 'playlist_play' },
         { name: 'Reference Answers', path: '/faculty/reference-answers', icon: 'verified' },
         { name: 'Review Calibration', path: '/faculty/calibration', icon: 'tune' },
-        { name: 'AI Improvement', path: '/faculty/ai-improvement', icon: 'auto_fix_high' }
+        { name: 'AI Improvement', path: '/faculty/ai-improvement', icon: 'auto_fix_high' },
+        { name: 'AI Agent', path: '/faculty/ai-agent', icon: 'smart_toy' }
       ]
     },
 
@@ -266,6 +268,7 @@ export const FacultyLayout: React.FC = () => {
 
         {/* Page Content Viewport */}
         <main className="flex-grow p-6 max-w-7xl mx-auto w-full">
+          <DemoModeBanner />
           <Outlet />
         </main>
       </div>

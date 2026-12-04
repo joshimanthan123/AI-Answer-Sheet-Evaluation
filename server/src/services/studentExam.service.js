@@ -891,15 +891,26 @@ export const submitStudentExam = async (studentId, examId, submitPayload = {}) =
     { $set: { isDeleted: true } }
   ).catch((cleanErr) => logger.warn(`Failed cleaning duplicate drafts: ${cleanErr.message}`));
 
-  // 6. Trigger HWR pipeline and wait up to 2.5s so immediate redirect to Submission History sees digitized text
-  const hwrPromise = processDigitalExamHWRBackground(finalizedSheet._id, studentId, studentId).catch((err) => {
-    logger.error(`Failed to trigger background HWR for AnswerSheet ${finalizedSheet._id}: ${err.message}`);
-  });
+  // 6. Trigger Automatic AI Evaluation Agent after atomic DB persistence
+  const { emitSubmissionUpdate } = await import("./realtimeEvents.service.js");
+  const { appendProcessingLog, CANONICAL_STATUSES } = await import("../utils/submissionStatus.js");
+  const { enqueueAutoEvaluation } = await import("./workAgent.service.js");
 
-  await Promise.race([
-    hwrPromise,
-    new Promise((resolve) => setTimeout(resolve, 2500)),
-  ]);
+  await appendProcessingLog(finalizedSheet._id, {
+    stage: "submission",
+    status: "submitted",
+    message: "Student submitted digital exam answer sheet",
+    attempt: 1,
+  });
+  emitSubmissionUpdate({
+    type: "submission_created",
+    answerSheetId: String(finalizedSheet._id),
+    studentId: String(studentId),
+    examId: String(examId),
+    canonicalStatus: CANONICAL_STATUSES.SUBMITTED,
+    submissionStatus: "Submitted",
+  });
+  enqueueAutoEvaluation(finalizedSheet._id);
 
   const latestSheet = await AnswerSheet.findById(finalizedSheet._id).lean();
   const sheetToReturn = latestSheet || finalizedSheet;

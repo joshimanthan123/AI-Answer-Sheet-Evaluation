@@ -10,6 +10,8 @@ import gradingService from "./ai/grading.service.js";
 import evaluationPipelineService from "./ai/evaluationPipeline.service.js";
 import logger from "../utils/logger.js";
 import { recordOverrideFeedback } from "./feedback.service.js";
+import { emitSubmissionUpdate } from "./realtimeEvents.service.js";
+import { resolveCanonicalSubmissionStatus, appendProcessingLog, CANONICAL_STATUSES } from "../utils/submissionStatus.js";
 import {
   getFacultyAccessibleExamAndSubjectIds,
   isFacultyAuthorizedForAnswerSheet,
@@ -205,15 +207,20 @@ export const getReviewQueue = async (filters = {}, userId) => {
           }
         : null,
       uploadedFileName: as.uploadedFileName || "",
+      enrollmentNumber: as.student?.rollNo || as.studentIdentifier || "",
       submissionType: as.submissionType || "UPLOAD",
       submissionStatus: as.submissionStatus,
+      canonicalStatus: resolveCanonicalSubmissionStatus(as, evaluation),
       processingStatus: as.processingStatus,
       ocrStatus: as.ocrStatus,
       ocrProvider: as.ocrProvider || "",
+      hasLowConfidenceOcr: Boolean(as.hasLowConfidenceOcr),
+      lowConfidenceQuestions: Array.isArray(as.lowConfidenceQuestions) ? as.lowConfidenceQuestions : [],
       evaluationStatus: as.evaluationStatus || evaluation?.evaluationStatus || "NOT_STARTED",
       reviewStatus: as.reviewStatus,
       errorMessage: as.errorMessage || as.evaluationError || "",
       evaluationCurrentStep: as.evaluationCurrentStep || "",
+      processingLogs: Array.isArray(as.processingLogs) ? as.processingLogs.slice(-10) : [],
       totalAwardedMarks: as.evaluationSummary?.totalAwardedMarks ?? evaluation?.obtainedMarks ?? evaluation?.totalAwardedMarks ?? 0,
       totalMaximumMarks: as.evaluationSummary?.totalMaximumMarks ?? evaluation?.totalMarks ?? evaluation?.totalMaximumMarks ?? as.exam?.totalMarks ?? 0,
       percentage: as.evaluationSummary?.percentage ?? evaluation?.percentage ?? 0,
@@ -737,10 +744,28 @@ export const approveReview = async (answerSheetId, userId) => {
   const summary = evaluationValidator.calculateEvaluationSummary(evaluation.questions);
 
   ansSheet.reviewStatus = "APPROVED";
+  ansSheet.submissionStatus = "Approved";
+  ansSheet.approvedAt = new Date();
   ansSheet.reviewedAt = new Date();
   ansSheet.reviewedBy = userId;
   ansSheet.evaluationSummary = summary;
   await ansSheet.save();
+
+  await appendProcessingLog(answerSheetId, {
+    stage: "faculty_review",
+    status: "approved",
+    message: `Evaluation approved by faculty (${summary.totalAwardedMarks}/${summary.totalMaximumMarks})`,
+  });
+  emitSubmissionUpdate({
+    type: "evaluation_approved",
+    answerSheetId: String(answerSheetId),
+    studentId: String(ansSheet.student || ""),
+    examId: String(ansSheet.exam || ""),
+    canonicalStatus: CANONICAL_STATUSES.APPROVED,
+    reviewStatus: "APPROVED",
+    totalAwardedMarks: summary.totalAwardedMarks,
+    totalMaximumMarks: summary.totalMaximumMarks,
+  });
 
   evaluation.reviewedAt = new Date();
   evaluation.reviewedBy = userId;
@@ -757,6 +782,60 @@ export const approveReview = async (answerSheetId, userId) => {
   await evaluation.save();
 
   logger.info(`Faculty ${userId} approved evaluation for AnswerSheet ${answerSheetId}`);
+  return { answerSheet: ansSheet, evaluation };
+};
+
+/**
+ * Rejects an evaluation during faculty review and flags it for revision/re-evaluation.
+ */
+export const rejectReview = async (answerSheetId, reason, userId) => {
+  const ansSheet = await AnswerSheet.findOne({ _id: answerSheetId, isDeleted: false });
+  if (!ansSheet) {
+    throw new ApiError(STATUS_CODES.NOT_FOUND, "Answer sheet not found.");
+  }
+
+  await validateAccess(ansSheet, userId);
+
+  if (ansSheet.reviewStatus === "FINALIZED" || ansSheet.resultPublication?.status === "RESULT_PUBLISHED") {
+    throw new ApiError(STATUS_CODES.BAD_REQUEST, "Cannot reject a finalized or published evaluation.");
+  }
+
+  const rejectionReason = (reason && String(reason).trim()) || "Rejected by faculty for manual review or re-evaluation";
+  ansSheet.reviewStatus = "REJECTED";
+  ansSheet.submissionStatus = "Awaiting Faculty Review";
+  ansSheet.rejectedAt = new Date();
+  ansSheet.rejectionReason = rejectionReason;
+  ansSheet.reviewedBy = userId;
+  ansSheet.reviewedAt = new Date();
+  await ansSheet.save();
+
+  const evaluation = await Evaluation.findOne({ answerSheet: answerSheetId, isDeleted: false });
+  if (evaluation) {
+    evaluation.reviewStatus = "revision_requested";
+    evaluation.auditHistory.push({
+      action: "REVIEW_REJECTED",
+      comment: rejectionReason,
+      changedBy: userId,
+    });
+    await evaluation.save();
+  }
+
+  await appendProcessingLog(answerSheetId, {
+    stage: "faculty_review",
+    status: "rejected",
+    message: `Evaluation rejected by faculty: ${rejectionReason}`,
+  });
+
+  emitSubmissionUpdate({
+    type: "evaluation_rejected",
+    answerSheetId: String(answerSheetId),
+    studentId: String(ansSheet.student || ""),
+    examId: String(ansSheet.exam || ""),
+    canonicalStatus: CANONICAL_STATUSES.AWAITING_FACULTY_REVIEW,
+    reviewStatus: "REJECTED",
+    rejectionReason,
+  });
+
   return { answerSheet: ansSheet, evaluation };
 };
 
@@ -1251,6 +1330,22 @@ export const finalizeStudentEvaluation = async (id, userId) => {
 
   await evaluation.save();
 
+  await appendProcessingLog(ansSheet._id, {
+    stage: "faculty_review",
+    status: "finalized",
+    message: `Evaluation finalized by faculty (${totalFacultyFinalMarks}/${summary.totalMaximumMarks})`,
+  });
+  emitSubmissionUpdate({
+    type: "evaluation_approved",
+    answerSheetId: String(ansSheet._id),
+    studentId: String(ansSheet.student || ""),
+    examId: String(ansSheet.exam || ""),
+    canonicalStatus: CANONICAL_STATUSES.APPROVED,
+    reviewStatus: "FINALIZED",
+    totalAwardedMarks: totalFacultyFinalMarks,
+    totalMaximumMarks: summary.totalMaximumMarks,
+  });
+
   return {
     evaluation,
     ansSheet,
@@ -1274,6 +1369,7 @@ export default {
   requestReEvaluation,
   requestRevision,
   approveReview,
+  rejectReview,
   finalizeReview,
   acceptAiQuestion,
   overrideQuestion,

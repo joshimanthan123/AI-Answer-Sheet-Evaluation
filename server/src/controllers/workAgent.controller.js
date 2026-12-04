@@ -55,4 +55,4 @@ export const cancel = asyncHandler(async (req, res) => {
   return sendSuccess(res, STATUS_CODES.OK, "Work Agent cancelled.", await getRunSnapshot(result, req.user));
 });
 
-export default { start, getRun, pause, resume, cancel };
+export default { start, getActive, getRun, pause, resume, cancel };

@@ -11,11 +11,14 @@ import {
 export const adminService = {
   // User Management
   getUsers: async (): Promise<User[]> => {
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        resolve(mockUsers);
-      }, 400);
-    });
+    try {
+      const response = await apiClient.get<any, any>('/v1/admin/users');
+      const list = response.data || response;
+      if (Array.isArray(list)) return list;
+    } catch {
+      // Fallback to mock only if backend is unreachable
+    }
+    return mockUsers;
   },
 
   createUser: async (user: Omit<User, 'id' | 'status'>): Promise<User> => {
@@ -154,40 +157,41 @@ export const adminService = {
 
   // System Logs
   getAuditLogs: async (): Promise<AuditLog[]> => {
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        resolve(mockAuditLogs.map(l => ({
+    try {
+      const response = await apiClient.get<any, any>('/v1/admin/logs');
+      const list = response.data || response;
+      if (Array.isArray(list) && list.length > 0) {
+        return list.map((l: any) => ({
           ...l,
           level: l.level || (l.status === 'success' ? 'info' : 'error'),
-          message: l.message || l.action
-        })));
-      }, 400);
-    });
+          message: l.message || l.action,
+        }));
+      }
+    } catch {
+      // Fallback if no audit logs exist yet
+    }
+    return mockAuditLogs.map(l => ({
+      ...l,
+      level: l.level || (l.status === 'success' ? 'info' : 'error'),
+      message: l.message || l.action
+    }));
   },
 
   getSystemLogs: async (): Promise<AuditLog[]> => {
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        resolve(mockAuditLogs.map(l => ({
-          ...l,
-          level: l.level || (l.status === 'success' ? 'info' : 'error'),
-          message: l.message || l.action
-        })));
-      }, 400);
-    });
+    return adminService.getAuditLogs();
   },
 
   // Update user role
   updateUserRole: async (userId: string, role: 'student' | 'faculty' | 'admin'): Promise<void> => {
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        const index = mockUsers.findIndex(u => u.id === userId);
-        if (index !== -1) {
-          mockUsers[index].role = role;
-        }
-        resolve();
-      }, 500);
-    });
+    try {
+      await apiClient.patch(`/v1/admin/users/${userId}/role`, { role });
+      return;
+    } catch {
+      const index = mockUsers.findIndex(u => u.id === userId);
+      if (index !== -1) {
+        mockUsers[index].role = role;
+      }
+    }
   }
 };
 

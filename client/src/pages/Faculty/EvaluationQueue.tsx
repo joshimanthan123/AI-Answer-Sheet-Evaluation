@@ -6,20 +6,25 @@ import { facultyService } from '../../services/faculty.service';
 import { examService, Exam } from '../../services/exam.service';
 import { answerSheetService } from '../../services/answerSheet.service';
 import { getErrorMessage } from '../../utils/fileDownload';
+import { useFacultyRealtimeUpdates } from '../../hooks/useFacultyRealtimeUpdates';
 
 interface QueueItem {
   id: string;
   evaluationId?: string | null;
   studentName: string;
+  enrollmentNumber?: string;
   studentEmail?: string;
   examTitle: string;
   subjectCode?: string;
   submissionType: string;
   uploadedFileName?: string;
   submittedAt: string;
+  canonicalStatus?: string;
   processingStatus: string;
   ocrStatus: string;
   ocrProvider?: string;
+  hasLowConfidenceOcr?: boolean;
+  lowConfidenceQuestions?: number[];
   evaluationStatus: string;
   reviewStatus: string;
   evaluationCurrentStep?: string;
@@ -77,15 +82,19 @@ export const EvaluationQueue: React.FC = () => {
         id: item.answerSheetId || item._id || item.id,
         evaluationId: item.evaluationId || null,
         studentName: item.student?.name || 'Student',
+        enrollmentNumber: item.enrollmentNumber || item.student?.rollNo || '',
         studentEmail: item.student?.email || '',
         examTitle: item.exam?.title || 'Untitled Exam',
         subjectCode: item.subject?.code || item.subject?.name || '',
         submissionType: item.submissionType || 'UPLOAD',
         uploadedFileName: item.uploadedFileName || '',
         submittedAt: item.submittedAt || item.updatedAt || item.createdAt || '',
+        canonicalStatus: item.canonicalStatus || item.submissionStatus || 'Submitted',
         processingStatus: item.processingStatus || 'UPLOADED',
         ocrStatus: item.ocrStatus || 'PENDING',
         ocrProvider: item.ocrProvider || '',
+        hasLowConfidenceOcr: Boolean(item.hasLowConfidenceOcr),
+        lowConfidenceQuestions: Array.isArray(item.lowConfidenceQuestions) ? item.lowConfidenceQuestions : [],
         evaluationStatus: item.evaluationStatus || 'PENDING',
         reviewStatus: item.reviewStatus || 'PENDING',
         evaluationCurrentStep: item.evaluationCurrentStep || '',
@@ -110,6 +119,10 @@ export const EvaluationQueue: React.FC = () => {
   useEffect(() => {
     fetchQueue(false);
   }, [fetchQueue]);
+
+  useFacultyRealtimeUpdates(() => {
+    fetchQueue(true);
+  }, autoRefresh);
 
   // Poll every 10s only when autoRefresh is enabled and there are active processing items
   useEffect(() => {
@@ -146,7 +159,7 @@ export const EvaluationQueue: React.FC = () => {
   const handleTriggerEvaluation = async (itemId: string) => {
     try {
       setBusyMap((prev) => ({ ...prev, [itemId]: 'eval' }));
-      await apiClient.post(`/answer-sheets/${itemId}/evaluate`);
+      await apiClient.post(`/v1/answer-sheets/${itemId}/evaluate`);
       addToast('AI evaluation pipeline queued on backend server.', 'success');
       await fetchQueue(true);
     } catch (err: any) {
@@ -314,15 +327,25 @@ export const EvaluationQueue: React.FC = () => {
                 {queue.map((item) => {
                   const isBusy = Boolean(busyMap[item.id]);
                   const hasFailed =
-                    item.processingStatus === 'FAILED' ||
-                    item.ocrStatus === 'FAILED' ||
-                    item.evaluationStatus === 'FAILED';
+                    item.canonicalStatus === 'OCR Failed' ||
+                    item.canonicalStatus === 'Evaluation Failed' ||
+                    String(item.processingStatus).toUpperCase() === 'FAILED' ||
+                    String(item.ocrStatus).toUpperCase() === 'FAILED' ||
+                    String(item.evaluationStatus).toUpperCase().includes('FAILED');
 
                   return (
                     <tr key={item.id} className="hover:bg-primary/5 transition-colors align-top">
                       <td className="p-4 pl-6">
-                        <div className="font-bold text-on-surface">{item.studentName}</div>
-                        <div className="text-[10px] text-outline mt-0.5 flex items-center gap-1.5 flex-wrap">
+                        <div className="font-bold text-on-surface">
+                          {item.studentName}
+                          {item.enrollmentNumber ? <span className="text-[11px] font-semibold text-outline ml-1.5">({item.enrollmentNumber})</span> : null}
+                        </div>
+                        <div className="mt-1">
+                          <span className={`inline-flex px-2 py-0.5 rounded-full border text-[10px] font-bold ${getBadgeStyle(item.canonicalStatus || item.processingStatus)}`}>
+                            {item.canonicalStatus || item.processingStatus}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-outline mt-1 flex items-center gap-1.5 flex-wrap">
                           <span className="px-1.5 py-0.5 rounded bg-surface-container font-bold uppercase text-[9px]">
                             {item.submissionType}
                           </span>
@@ -346,6 +369,11 @@ export const EvaluationQueue: React.FC = () => {
                         </span>
                         {item.ocrProvider && (
                           <div className="text-[10px] text-outline mt-1">Engine: {item.ocrProvider}</div>
+                        )}
+                        {item.hasLowConfidenceOcr && (
+                          <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-bold">
+                            Unclear Handwriting {item.lowConfidenceQuestions?.length ? `(Q${item.lowConfidenceQuestions.join(', Q')})` : ''}
+                          </div>
                         )}
                         {item.errorMessage && (
                           <div className="mt-1.5 p-2 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200/70 text-[10px] text-red-700 dark:text-red-300 max-w-[240px]">
@@ -402,7 +430,7 @@ export const EvaluationQueue: React.FC = () => {
                               disabled={isBusy}
                               className="px-2.5 py-1.5 bg-amber-600 text-white rounded-lg font-bold text-[10px] hover:bg-amber-700 cursor-pointer disabled:opacity-60"
                             >
-                              {busyMap[item.id] === 'ocr' ? 'Retrying...' : 'Retry OCR'}
+                              {busyMap[item.id] === 'ocr' ? 'Reprocessing...' : 'Reprocess'}
                             </button>
                           )}
 

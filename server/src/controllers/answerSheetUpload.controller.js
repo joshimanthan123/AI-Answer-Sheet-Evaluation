@@ -1,3 +1,5 @@
+import fs from "fs";
+import path from "path";
 import answerSheetUploadService from "../services/answerSheetUpload.service.js";
 import { sendSuccess } from "../helpers/response.js";
 import { STATUS_CODES } from "../constants/statusCodes.js";
@@ -13,6 +15,18 @@ export const uploadAnswerSheet = asyncHandler(async (req, res) => {
   }
   if (!file) {
     throw new ApiError(STATUS_CODES.BAD_REQUEST, "Multer file upload is required");
+  }
+
+  // Validate PDF header bytes for .pdf / application/pdf uploads to reject corrupted PDFs early
+  const ext = path.extname(file.originalname || "").toLowerCase();
+  if ((ext === ".pdf" || file.mimetype === "application/pdf") && file.path && fs.existsSync(file.path)) {
+    const fd = fs.openSync(file.path, "r");
+    const headerBuf = Buffer.alloc(5);
+    const bytesRead = fs.readSync(fd, headerBuf, 0, 5, 0);
+    fs.closeSync(fd);
+    if (bytesRead < 5 || headerBuf.toString("ascii") !== "%PDF-") {
+      throw new ApiError(STATUS_CODES.BAD_REQUEST, "Uploaded PDF file is corrupted or invalid.");
+    }
   }
 
   const result = await answerSheetUploadService.uploadAnswerSheet(examId, file, req.user._id);

@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useNotifications } from '../context/NotificationContext';
 import ToastContainer from '../components/ui/Toast';
+import DemoModeBanner from '../components/DemoModeBanner';
 
 export const StudentLayout: React.FC = () => {
   const { user, logout } = useAuth();
@@ -207,6 +208,7 @@ export const StudentLayout: React.FC = () => {
 
         {/* Viewport for Pages */}
         <main className="flex-grow p-6 max-w-7xl mx-auto w-full">
+          <DemoModeBanner />
           <Outlet />
         </main>
       </div>

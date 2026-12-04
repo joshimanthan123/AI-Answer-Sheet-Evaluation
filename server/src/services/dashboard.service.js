@@ -6,6 +6,7 @@ import Notification from "../models/Notification.js";
 import Subject from "../models/Subject.js";
 import { ROLES } from "../constants/roles.js";
 import { getStudentEligibleSubjectIds, getExamStatusAndEligibility, mapInternalStatusToPipeline } from "./studentExam.service.js";
+import { resolveCanonicalSubmissionStatus, CANONICAL_STATUSES } from "../utils/submissionStatus.js";
 
 export const getStudentDashboard = async (studentId) => {
   const now = new Date();
@@ -229,39 +230,52 @@ export const getFacultyDashboard = async (facultyId, options = {}) => {
   }).populate("subject", "name code");
 
   // 4. Statistics Counts
-  const totalSubjects = facultySubjects.length;
+  const totalSubjects = filteredSubjectIds.length;
   const totalExams = facultyExams.length;
   const totalAnswerSheets = await AnswerSheet.countDocuments({
     exam: { $in: examIds },
     isDeleted: false,
   });
 
-  const pendingEvaluations = await AnswerSheet.countDocuments({
+  const allFacultySheets = await AnswerSheet.find({
     exam: { $in: examIds },
-    submissionStatus: { $in: ["Submitted", "Pending AI Evaluation", "Faculty Review", "Pending", "Processing"] },
     isDeleted: false,
-  });
+    isFinalSubmission: { $ne: false },
+    submissionStatus: { $nin: ["Draft", "Started", "Auto Saving"] },
+  })
+    .select("submissionStatus processingStatus ocrStatus evaluationStatus reviewStatus resultPublication")
+    .lean();
 
-  const completedEvaluations = await AnswerSheet.countDocuments({
-    exam: { $in: examIds },
-    $or: [
-      { submissionStatus: { $in: ["Published", "Completed", "Evaluated", "Finalized"] } },
-      { reviewStatus: { $in: ["finalized", "published", "approved"] } },
-      { evaluationStatus: { $in: ["PUBLISHED", "FINALIZED", "finalized"] } },
-    ],
-    isDeleted: false,
-  });
+  let pendingSubmissions = 0;
+  let currentlyProcessing = 0;
+  let awaitingFacultyReview = 0;
+  let approvedEvaluations = 0;
+  let failedEvaluations = 0;
 
-  const failedEvaluations = await AnswerSheet.countDocuments({
-    exam: { $in: examIds },
-    $or: [
-      { ocrStatus: "failed" },
-      { processingStatus: "failed" },
-      { submissionStatus: "Failed" },
-      { evaluationStatus: "EVALUATION_FAILED" },
-    ],
-    isDeleted: false,
-  });
+  for (const s of allFacultySheets) {
+    const cs = resolveCanonicalSubmissionStatus(s);
+    if (cs === CANONICAL_STATUSES.SUBMITTED || cs === CANONICAL_STATUSES.PENDING) {
+      pendingSubmissions++;
+    } else if (
+      cs === CANONICAL_STATUSES.PROCESSING ||
+      cs === CANONICAL_STATUSES.OCR_COMPLETED ||
+      cs === CANONICAL_STATUSES.EVALUATING
+    ) {
+      currentlyProcessing++;
+    } else if (
+      cs === CANONICAL_STATUSES.EVALUATION_COMPLETED ||
+      cs === CANONICAL_STATUSES.AWAITING_FACULTY_REVIEW
+    ) {
+      awaitingFacultyReview++;
+    } else if (cs === CANONICAL_STATUSES.APPROVED) {
+      approvedEvaluations++;
+    } else if (cs === CANONICAL_STATUSES.OCR_FAILED || cs === CANONICAL_STATUSES.EVALUATION_FAILED) {
+      failedEvaluations++;
+    }
+  }
+
+  const pendingEvaluations = pendingSubmissions + currentlyProcessing + awaitingFacultyReview;
+  const completedEvaluations = approvedEvaluations;
 
   // 5. Query evaluations for charts & calculations
   const sheetIds = await AnswerSheet.find({ exam: { $in: examIds }, isDeleted: false }).distinct("_id");
@@ -373,11 +387,24 @@ export const getFacultyDashboard = async (facultyId, options = {}) => {
   recentActivity.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   const finalRecentActivity = recentActivity.slice(0, 5);
 
+  const enrichedRecentSubmissions = recentSubmissions.slice(0, 5).map((sheet) => {
+    const obj = typeof sheet.toObject === "function" ? sheet.toObject() : sheet;
+    return {
+      ...obj,
+      canonicalStatus: resolveCanonicalSubmissionStatus(obj),
+      enrollmentNumber: obj.student?.rollNo || obj.studentIdentifier || "",
+    };
+  });
+
   return {
     statistics: {
       totalSubjects,
       totalExams,
       totalAnswerSheets,
+      pendingSubmissions,
+      currentlyProcessing,
+      awaitingFacultyReview,
+      approvedEvaluations,
       pendingEvaluations,
       completedEvaluations,
       failedEvaluations,
@@ -386,7 +413,7 @@ export const getFacultyDashboard = async (facultyId, options = {}) => {
     },
     todaysExamsCount: todaysExams.length,
     todaysExams,
-    recentSubmissions: recentSubmissions.slice(0, 5),
+    recentSubmissions: enrichedRecentSubmissions,
     recentActivity: finalRecentActivity,
     chartData: {
       markDistribution: distribution,

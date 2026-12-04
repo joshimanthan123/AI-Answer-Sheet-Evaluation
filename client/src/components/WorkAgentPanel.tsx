@@ -150,7 +150,11 @@ export const WorkAgentPanel: React.FC = () => {
                 {tasks.map((task) => (
                   <div key={task._id} className="px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="text-xs font-semibold text-on-surface truncate">{task.answerSheetId?.uploadedFileName || task.answerSheetId?._id || 'Answer sheet'}</div>
+                      <div className="text-xs font-semibold text-on-surface truncate">
+                        {typeof task.answerSheetId === 'string'
+                          ? task.answerSheetId
+                          : task.answerSheetId?.uploadedFileName || task.answerSheetId?._id || 'Answer sheet'}
+                      </div>
                       <div className="text-[10px] text-on-surface-variant">{String(task.stage).replaceAll('_', ' ')}{task.reviewReason ? ` · ${task.reviewReason}` : ''}</div>
                       {task.lastError && <div className="text-[10px] text-error">{task.lastError}</div>}
                     </div>

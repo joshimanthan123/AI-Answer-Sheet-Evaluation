@@ -55,6 +55,7 @@ import AdvancedAnalyticsDashboard from '../pages/Faculty/AdvancedAnalyticsDashbo
 import AIImprovementDashboard from '../pages/Faculty/AIImprovementDashboard';
 import ReferenceAnswersPage from '../pages/Faculty/ReferenceAnswersPage';
 import CalibrationDashboard from '../pages/Faculty/CalibrationDashboard';
+import FacultyAIAgent from '../pages/Faculty/AIAgent';
 
 // Admin Pages
 
@@ -131,6 +132,7 @@ export const AppRoutes: React.FC = () => {
           <Route path="advanced-analytics" element={<AnalyticsDashboard initialMode="advanced" />} />
           <Route path="calibration" element={<CalibrationDashboard />} />
           <Route path="ai-improvement" element={<AIImprovementDashboard />} />
+          <Route path="ai-agent" element={<FacultyAIAgent />} />
           <Route path="feedback" element={<AIImprovementDashboard />} />
           <Route path="settings" element={<FacultySettings />} />
           <Route path="subjects" element={<FacultySubjects />} />
@@ -145,6 +147,7 @@ export const AppRoutes: React.FC = () => {
           <Route path="registries" element={<AdminRegistries />} />
           <Route path="ai-config" element={<AdminAIConfig />} />
           <Route path="ai-improvement" element={<AIImprovementDashboard />} />
+          <Route path="ai-agent" element={<FacultyAIAgent />} />
           <Route path="feedback" element={<AIImprovementDashboard />} />
           <Route path="analytics" element={<AnalyticsDashboard initialMode="exam" hideModeToggle />} />
           <Route path="advanced-analytics" element={<AdvancedAnalyticsDashboard />} />

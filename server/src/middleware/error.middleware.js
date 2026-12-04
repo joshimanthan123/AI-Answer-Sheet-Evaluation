@@ -1827,7 +1827,32 @@ const errorHandler = async (err, req, res, next) => {
     }
   }
 
+  // Clean up any temporary uploaded files on failed requests
+  try {
+    if (req.file?.path && fs.existsSync(req.file.path)) {
+      fs.unlinkSync(req.file.path);
+    }
+    if (Array.isArray(req.files)) {
+      for (const f of req.files) {
+        if (f?.path && fs.existsSync(f.path)) {
+          fs.unlinkSync(f.path);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal cleanup error
+  }
+
   let error = err;
+
+  // Map Multer upload errors to proper 4xx client status codes
+  if (error && error.name === "MulterError") {
+    if (error.code === "LIMIT_FILE_SIZE") {
+      error = new ApiError(413, "Uploaded file exceeds maximum allowed size.");
+    } else {
+      error = new ApiError(STATUS_CODES.BAD_REQUEST, error.message || "Invalid file upload.");
+    }
+  }
 
   // Check if error is an instance of ApiError, if not convert it
   if (!(error instanceof ApiError)) {

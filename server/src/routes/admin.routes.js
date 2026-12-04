@@ -10,5 +10,8 @@ router.use(authMiddleware);
 router.use(authorize(ROLES.ADMIN));
 
 router.get("/dashboard", adminController.getAdminDashboard);
+router.get("/users", adminController.getUsers);
+router.patch("/users/:id/role", adminController.updateUserRole);
+router.get("/logs", adminController.getAuditLogs);
 
 export default router;

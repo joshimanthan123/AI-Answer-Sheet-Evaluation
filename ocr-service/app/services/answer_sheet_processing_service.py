@@ -446,7 +446,7 @@ class AnswerSheetProcessingService:
 
                     if is_native_digital_page:
                         # 2b. Native digital PDF page: preserve exact embedded PDF text directly without HWR OCR
-                        from app.schemas.ocr import HWRResponse
+                        from app.models.hwr_models import HWRResult as HWRResponse
                         native_text = "\n".join(l.text for l in native_lines if getattr(l, "text", "").strip())
                         native_words = [w for l in native_lines for w in getattr(l, "words", [])]
                         native_bboxes = [l.boundingBox for l in native_lines if getattr(l, "boundingBox", None)]

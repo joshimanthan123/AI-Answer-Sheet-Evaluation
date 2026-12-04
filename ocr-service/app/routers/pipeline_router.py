@@ -578,15 +578,16 @@ async def recognize_strokes(
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     contrast_img = clahe.apply(gray_img)
 
-    # Save question-isolated diagnostic images as well as legacy debug filenames
-    cv2.imwrite(os.path.join(debug_dir, "01_original_canvas_render.png"), orig_1x_img)
-    cv2.imwrite(os.path.join(debug_dir, "02_upscaled.png"), img_2x)
-    cv2.imwrite(os.path.join(debug_dir, "02_upscaled_3x.png"), img_3x)
-    cv2.imwrite(os.path.join(debug_dir, "03_grayscale.png"), gray_img)
-    cv2.imwrite(os.path.join(debug_dir, "04_contrast_enhanced.png"), contrast_img)
-    cv2.imwrite(os.path.join(debug_dir, "05_final_ocr_input.png"), final_img)
-    cv2.imwrite(os.path.join(debug_dir, "generated_student_handwriting.png"), final_img)
-    cv2.imwrite(os.path.join(debug_dir, f"generated_student_handwriting_{q_tag}.png"), final_img)
+    # Save question-isolated diagnostic images only when explicitly enabled
+    if os.getenv("OCR_DEBUG_SAVE_IMAGES", "false").lower() == "true":
+        cv2.imwrite(os.path.join(debug_dir, "01_original_canvas_render.png"), orig_1x_img)
+        cv2.imwrite(os.path.join(debug_dir, "02_upscaled.png"), img_2x)
+        cv2.imwrite(os.path.join(debug_dir, "02_upscaled_3x.png"), img_3x)
+        cv2.imwrite(os.path.join(debug_dir, "03_grayscale.png"), gray_img)
+        cv2.imwrite(os.path.join(debug_dir, "04_contrast_enhanced.png"), contrast_img)
+        cv2.imwrite(os.path.join(debug_dir, "05_final_ocr_input.png"), final_img)
+        cv2.imwrite(os.path.join(debug_dir, "generated_student_handwriting.png"), final_img)
+        cv2.imwrite(os.path.join(debug_dir, f"generated_student_handwriting_{q_tag}.png"), final_img)
 
     orig_b64_uri = f"data:image/png;base64,{encode_to_base64(orig_1x_img)}"
     ocr_b64_uri = f"data:image/png;base64,{encode_to_base64(final_img)}"

@@ -101,6 +101,8 @@ const answerKeySchema = new mongoose.Schema(
   }
 );
 
+answerKeySchema.index({ examId: 1, isActive: 1, uploadStatus: 1 });
+
 const AnswerKey = mongoose.model("AnswerKey", answerKeySchema);
 export default AnswerKey;
 export { AnswerKey };

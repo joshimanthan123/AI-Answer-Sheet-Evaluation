@@ -13,11 +13,13 @@ import asyncHandler from "../utils/asyncHandler.js";
 const auth = asyncHandler(async (req, res, next) => {
   let token;
 
-  // Retrieve token from Authorization Bearer header or cookies
+  // Retrieve token from Authorization Bearer header, cookies, or SSE events query param
   if (req.headers.authorization && req.headers.authorization.startsWith("Bearer")) {
     token = req.headers.authorization.split(" ")[1];
   } else if (req.cookies && req.cookies.accessToken) {
     token = req.cookies.accessToken;
+  } else if (req.query && req.query.token && req.originalUrl?.includes("/events")) {
+    token = req.query.token;
   }
 
   if (!token) {
